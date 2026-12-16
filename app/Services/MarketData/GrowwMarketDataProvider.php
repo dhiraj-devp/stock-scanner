@@ -24,6 +24,12 @@ class GrowwMarketDataProvider
     public const DEFAULT_RETRY_COUNT = 2;
     public const SHORTEST_LEASE_SECONDS = 210;
     public const MAX_RATE_LIMIT_WAIT_SECONDS = 61;
+    public const MIN_COOLDOWN_SECONDS = 0.5;
+    public const MAX_RETRY_WAIT_SECONDS = 12.0;
+    public const MAX_COOLDOWN_SECONDS = self::MAX_RETRY_WAIT_SECONDS;
+    public const MAX_SHARED_COOLDOWN_SECONDS = 300.0;
+    public const MAX_BACKOFF_SECONDS = 8.0;
+    public const MAX_JITTER_SECONDS = 0.5;
 
     protected string $baseUrl = 'https://api.groww.in';
     protected ?string $accessToken = null;
@@ -96,8 +102,9 @@ class GrowwMarketDataProvider
     }
 
     /**
-     * Worst-case single-call blocking time: token refresh (up to 3 POSTs) + rate-limiter sleep
-     * + HTTP attempts (retryCount + 1) + inter-attempt backoff sleeps.
+     * Worst-case single-call blocking time: token refresh (up to 3 POSTs) + cumulative rate-limiter
+     * wait budget across all attempts (MAX_RATE_LIMIT_WAIT_SECONDS) + HTTP attempts (retryCount + 1)
+     * + bounded per-retry backoff/wait budget (MAX_RETRY_WAIT_SECONDS + MAX_JITTER_SECONDS).
      */
     public static function calculateWorstCaseBlockingSeconds(
         int $timeoutSeconds,
@@ -106,12 +113,465 @@ class GrowwMarketDataProvider
     ): float {
         $tokenRefreshSeconds = 3 * $timeoutSeconds;
         $httpAttemptsSeconds = ($retryCount + 1) * $timeoutSeconds;
-        $backoffSeconds = 0.0;
-        for ($i = 1; $i <= $retryCount; $i++) {
-            $backoffSeconds += 0.2 * $i;
+        $retryDelaySeconds = $retryCount * (self::MAX_RETRY_WAIT_SECONDS + self::MAX_JITTER_SECONDS);
+
+        return $tokenRefreshSeconds + $rateLimitWaitSeconds + $httpAttemptsSeconds + $retryDelaySeconds;
+    }
+
+    public function getRateLimiter(): GrowwRateLimiter
+    {
+        return $this->rateLimiter;
+    }
+
+    /**
+     * Parse an HTTP Retry-After header (numeric seconds or RFC HTTP-date) preserving valid long
+     * provider cooldowns up to MAX_SHARED_COOLDOWN_SECONDS (never truncating to MAX_RETRY_WAIT_SECONDS).
+     * Returns null when absent, expired, non-positive, or malformed so fallback backoff applies.
+     */
+    public function parseRetryAfterSeconds(?string $headerValue, ?float $nowTimestamp = null): ?float
+    {
+        return $this->parseRetryAfterDetails($headerValue, $nowTimestamp)['seconds'];
+    }
+
+    /**
+     * @return array{seconds: ?float, capped: bool}
+     */
+    protected function parseRetryAfterDetails(?string $headerValue, ?float $nowTimestamp = null): array
+    {
+        if ($headerValue === null) {
+            return ['seconds' => null, 'capped' => false];
         }
 
-        return $tokenRefreshSeconds + $rateLimitWaitSeconds + $httpAttemptsSeconds + $backoffSeconds;
+        $trimmed = trim($headerValue);
+        if ($trimmed === '') {
+            return ['seconds' => null, 'capped' => false];
+        }
+
+        if (is_numeric($trimmed)) {
+            $seconds = (float) $trimmed;
+            if (!is_finite($seconds) || $seconds <= 0.0) {
+                return ['seconds' => null, 'capped' => false];
+            }
+
+            $capped = $seconds > self::MAX_SHARED_COOLDOWN_SECONDS;
+            $bounded = min(self::MAX_SHARED_COOLDOWN_SECONDS, max(self::MIN_COOLDOWN_SECONDS, $seconds));
+
+            return ['seconds' => $bounded, 'capped' => $capped];
+        }
+
+        try {
+            $target = Carbon::parse($trimmed, 'UTC');
+        } catch (Throwable) {
+            return ['seconds' => null, 'capped' => false];
+        }
+
+        $now = $nowTimestamp ?? $this->currentClockTimestamp();
+        $delta = (float) $target->getTimestamp() - $now;
+        if (!is_finite($delta) || $delta <= 0.0) {
+            return ['seconds' => null, 'capped' => false];
+        }
+
+        $capped = $delta > self::MAX_SHARED_COOLDOWN_SECONDS;
+        $bounded = min(self::MAX_SHARED_COOLDOWN_SECONDS, max(self::MIN_COOLDOWN_SECONDS, $delta));
+
+        return ['seconds' => $bounded, 'capped' => $capped];
+    }
+
+    protected function calculateRetryDelaySeconds(int $attempt, float $baseSeconds, float $maxSeconds): float
+    {
+        $exponential = min($maxSeconds, $baseSeconds * (2 ** max(0, $attempt - 1)));
+        $jitter = $this->randomJitterSeconds(self::MAX_JITTER_SECONDS);
+
+        return min($maxSeconds + self::MAX_JITTER_SECONDS, $exponential + $jitter);
+    }
+
+    protected function randomJitterSeconds(float $maxJitterSeconds): float
+    {
+        $maxMillis = max(0, (int) round($maxJitterSeconds * 1000));
+        if ($maxMillis <= 0) {
+            return 0.0;
+        }
+
+        return random_int(0, $maxMillis) / 1000.0;
+    }
+
+    protected function currentClockTimestamp(): float
+    {
+        $now = Carbon::now();
+        return (float) $now->getTimestamp() + ($now->micro / 1_000_000.0);
+    }
+
+    protected function sleepSeconds(float $seconds, ?callable $heartbeat = null): void
+    {
+        $remainingMicros = max(0, (int) round($seconds * 1_000_000));
+        while ($remainingMicros > 0) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
+            $sliceMicros = min(5_000_000, $remainingMicros);
+            $this->sleepMicros($sliceMicros);
+            $remainingMicros -= $sliceMicros;
+        }
+
+        if ($heartbeat !== null && $seconds > 0.0) {
+            $heartbeat();
+        }
+    }
+
+    protected function sleepMicros(int $micros): void
+    {
+        if ($micros > 0) {
+            usleep($micros);
+        }
+    }
+
+    /**
+     * Centralized authenticated Groww GET execution with per-attempt rate-limit reservation,
+     * shared HTTP 429 cooldown propagation, Retry-After support, bounded exponential backoff + jitter,
+     * heartbeat-safe wait slicing, and structured attempt/delay logging.
+     *
+     * @return array{
+     *   success: bool,
+     *   status: string,
+     *   status_code: int,
+     *   message: ?string,
+     *   response: ?Response,
+     *   summary: array<string, mixed>
+     * }
+     */
+    protected function executeAuthenticatedRequest(
+        string $endpoint,
+        array $params = [],
+        ?string $symbol = null,
+        ?int $batchNumber = null,
+        ?string $stage = null,
+        int $symbolsRequested = 1,
+        ?int $scanId = null,
+        array $extraMetadata = [],
+        ?callable $heartbeat = null,
+        array $nonRetryableStatuses = [400, 401, 403, 404]
+    ): array {
+        $startTime = microtime(true);
+        $attempt = 0;
+        $response = null;
+        $lastException = null;
+        $attemptHistory = [];
+        $lastRetryDelaySeconds = 0.0;
+        $lastRetryAfterUsed = false;
+        $lastRetryAfterSeconds = null;
+        $lastRetryAfterCapped = false;
+        $lastCooldownRegisteredMs = 0;
+        $anyCooldownActive = false;
+        $retryBudgetExceeded = false;
+        $rateLimitedBeforeHttp = false;
+        $remainingThrottleBudget = (float) self::MAX_RATE_LIMIT_WAIT_SECONDS;
+
+        while ($attempt <= $this->retryCount) {
+            $attempt++;
+            $response = null;
+            $lastException = null;
+
+            $throttleResult = $this->rateLimiter->throttle($heartbeat, null, $remainingThrottleBudget);
+            $remainingThrottleBudget = max(0.0, $remainingThrottleBudget - (($throttleResult['wait_ms'] ?? 0) / 1000.0));
+            $throttleCooldownActive = !empty($throttleResult['cooldown_active']);
+            if ($throttleCooldownActive) {
+                $anyCooldownActive = true;
+            }
+
+            if (empty($throttleResult['allowed'])) {
+                $rateLimitedBeforeHttp = true;
+                $retryBudgetExceeded = true;
+                $remainingWaitMs = (int) ($throttleResult['remaining_wait_ms'] ?? 0);
+
+                $attemptHistory[] = [
+                    'attempt' => $attempt,
+                    'http_status' => 429,
+                    'retry_delay_ms' => 0,
+                    'retry_after_used' => false,
+                    'shared_cooldown_active' => $throttleCooldownActive,
+                    'throttle_wait_ms' => (int) ($throttleResult['wait_ms'] ?? 0),
+                    'remaining_cooldown_ms' => $throttleCooldownActive ? $remainingWaitMs : 0,
+                    'remaining_wait_ms' => $remainingWaitMs,
+                    'retry_budget_exceeded' => true,
+                    'skipped_before_http' => true,
+                ];
+                break;
+            }
+
+            try {
+                $response = $this->client()->get($endpoint, $params);
+            } catch (RecoveryLockException $e) {
+                throw $e;
+            } catch (Throwable $e) {
+                $lastException = $e;
+            }
+
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
+            $statusCode = $response ? $response->status() : 0;
+            $isSuccess = $response ? $response->successful() : false;
+
+            if ($isSuccess) {
+                $attemptHistory[] = [
+                    'attempt' => $attempt,
+                    'http_status' => $statusCode,
+                    'retry_delay_ms' => 0,
+                    'retry_after_used' => false,
+                    'shared_cooldown_active' => !empty($throttleResult['cooldown_active']),
+                    'throttle_wait_ms' => $throttleResult['wait_ms'],
+                ];
+                break;
+            }
+
+            if ($response && in_array($statusCode, $nonRetryableStatuses, true)) {
+                $attemptHistory[] = [
+                    'attempt' => $attempt,
+                    'http_status' => $statusCode,
+                    'retry_delay_ms' => 0,
+                    'retry_after_used' => false,
+                    'shared_cooldown_active' => !empty($throttleResult['cooldown_active']),
+                    'throttle_wait_ms' => $throttleResult['wait_ms'],
+                ];
+                break;
+            }
+
+            $is429 = $response && $statusCode === 429;
+            $is5xx = $response && $response->serverError();
+            $isNetworkError = $response === null && $lastException !== null;
+
+            if (!$is429 && !$is5xx && !$isNetworkError) {
+                $attemptHistory[] = [
+                    'attempt' => $attempt,
+                    'http_status' => $statusCode,
+                    'retry_delay_ms' => 0,
+                    'retry_after_used' => false,
+                    'shared_cooldown_active' => !empty($throttleResult['cooldown_active']),
+                    'throttle_wait_ms' => $throttleResult['wait_ms'],
+                ];
+                break;
+            }
+
+            $willRetry = $attempt <= $this->retryCount;
+
+            if ($is429) {
+                $retryAfterHeader = $response->header('Retry-After');
+                $parsed = $this->parseRetryAfterDetails($retryAfterHeader !== '' ? $retryAfterHeader : null);
+                $parsedRetryAfter = $parsed['seconds'];
+                $retryAfterUsed = $parsedRetryAfter !== null;
+                $cooldownSeconds = $retryAfterUsed
+                    ? $parsedRetryAfter
+                    : $this->calculateRetryDelaySeconds($attempt, 2.0, self::MAX_RETRY_WAIT_SECONDS);
+
+                $this->rateLimiter->registerCooldown($cooldownSeconds);
+                $anyCooldownActive = true;
+                $lastRetryAfterUsed = $retryAfterUsed;
+                $lastRetryAfterSeconds = $parsedRetryAfter;
+                $lastRetryAfterCapped = $parsed['capped'];
+                $lastCooldownRegisteredMs = (int) round($cooldownSeconds * 1000);
+
+                $effectiveWaitSeconds = max($cooldownSeconds, $this->rateLimiter->getCooldownRemainingSeconds());
+                $exceedsPerRetryBudget = $effectiveWaitSeconds > self::MAX_RETRY_WAIT_SECONDS;
+                $exceedsCallThrottleBudget = $effectiveWaitSeconds > $remainingThrottleBudget;
+
+                if ($exceedsPerRetryBudget || $exceedsCallThrottleBudget) {
+                    $retryBudgetExceeded = true;
+                }
+
+                $canRetryThisRequest = $willRetry && !$exceedsPerRetryBudget && !$exceedsCallThrottleBudget;
+
+                if ($canRetryThisRequest) {
+                    $lastRetryDelaySeconds = $effectiveWaitSeconds;
+                }
+
+                $entry = [
+                    'attempt' => $attempt,
+                    'http_status' => 429,
+                    'retry_delay_ms' => $canRetryThisRequest ? (int) round($effectiveWaitSeconds * 1000) : 0,
+                    'retry_after_used' => $retryAfterUsed,
+                    'retry_after_seconds' => $parsedRetryAfter !== null ? round($parsedRetryAfter, 3) : null,
+                    'retry_after_capped' => $parsed['capped'],
+                    'shared_cooldown_active' => true,
+                    'cooldown_registered_ms' => $lastCooldownRegisteredMs,
+                    'effective_cooldown_ms' => (int) round($effectiveWaitSeconds * 1000),
+                    'retry_budget_exceeded' => ($exceedsPerRetryBudget || $exceedsCallThrottleBudget),
+                    'throttle_wait_ms' => $throttleResult['wait_ms'],
+                    'exhausted' => !$canRetryThisRequest,
+                ];
+                $attemptHistory[] = $entry;
+
+                if (!$canRetryThisRequest) {
+                    if ($exceedsPerRetryBudget || $exceedsCallThrottleBudget) {
+                        $this->scannerLogger->warning(
+                            'API_RATE_LIMIT',
+                            "HTTP 429 from {$endpoint}: shared cooldown ({$entry['effective_cooldown_ms']}ms) exceeds per-request retry budget; returning RATE_LIMITED without early retry.",
+                            [
+                                'endpoint' => $endpoint,
+                                'http_method' => 'GET',
+                                'response_status' => 429,
+                                'symbol' => $symbol,
+                                'batch_number' => $batchNumber,
+                                'stage' => $stage,
+                                'summary' => $entry,
+                            ]
+                        );
+                    }
+                    break;
+                }
+
+                $this->scannerLogger->warning('API_RETRY', "HTTP 429 from {$endpoint} on attempt {$attempt}; shared cooldown {$entry['cooldown_registered_ms']}ms active.", [
+                    'endpoint' => $endpoint,
+                    'http_method' => 'GET',
+                    'response_status' => 429,
+                    'symbol' => $symbol,
+                    'batch_number' => $batchNumber,
+                    'stage' => $stage,
+                    'summary' => $entry,
+                ]);
+
+                // Cooldown wait executes atomically inside next attempt's rateLimiter->throttle($heartbeat)
+                continue;
+            }
+
+            // 5xx or network failure: exponential backoff with jitter before reserving next slot
+            $delaySeconds = $willRetry
+                ? $this->calculateRetryDelaySeconds($attempt, 0.5, self::MAX_BACKOFF_SECONDS)
+                : 0.0;
+
+            if ($willRetry) {
+                $lastRetryDelaySeconds = $delaySeconds;
+            }
+
+            $entry = [
+                'attempt' => $attempt,
+                'http_status' => $statusCode,
+                'retry_delay_ms' => (int) round($delaySeconds * 1000),
+                'retry_after_used' => false,
+                'shared_cooldown_active' => !empty($throttleResult['cooldown_active']),
+                'throttle_wait_ms' => $throttleResult['wait_ms'],
+                'error' => $lastException?->getMessage(),
+                'exhausted' => !$willRetry,
+            ];
+            $attemptHistory[] = $entry;
+
+            if (!$willRetry) {
+                break;
+            }
+
+            $this->scannerLogger->warning('API_RETRY', ($statusCode > 0 ? "HTTP {$statusCode}" : 'Network error') . " from {$endpoint} on attempt {$attempt}; retrying in {$entry['retry_delay_ms']}ms.", [
+                'endpoint' => $endpoint,
+                'http_method' => 'GET',
+                'response_status' => $statusCode,
+                'symbol' => $symbol,
+                'batch_number' => $batchNumber,
+                'stage' => $stage,
+                'summary' => $entry,
+            ]);
+
+            $this->sleepSeconds($delaySeconds, $heartbeat);
+        }
+
+        $durationMs = (int) round((microtime(true) - $startTime) * 1000);
+        $statusCode = $rateLimitedBeforeHttp ? 429 : ($response ? $response->status() : 0);
+        $isSuccess = !$rateLimitedBeforeHttp && ($response ? $response->successful() : false);
+        $errorMessage = null;
+
+        if (!$isSuccess) {
+            if ($rateLimitedBeforeHttp) {
+                $lastAttemptEntry = $attemptHistory[count($attemptHistory) - 1] ?? [];
+                $cooldownWasActive = !empty($lastAttemptEntry['shared_cooldown_active']);
+                if ($cooldownWasActive) {
+                    $remMs = (int) ($lastAttemptEntry['remaining_cooldown_ms'] ?? 0);
+                    $errorMessage = "HTTP 429: Active shared cooldown exceeds remaining rate-limit wait budget ({$remMs}ms remaining).";
+                } else {
+                    $remMs = (int) ($lastAttemptEntry['remaining_wait_ms'] ?? 0);
+                    $errorMessage = "HTTP 429: Sliding-window rate-limit wait exceeds remaining rate-limit wait budget ({$remMs}ms remaining).";
+                }
+            } else {
+                if ($response) {
+                    $bodySnippet = substr($this->redactErrorMessage(substr($response->body(), 0, 2000)), 0, 200);
+                    $errorMessage = $this->redactErrorMessage("HTTP {$response->status()}: {$bodySnippet}");
+                } else {
+                    $errorMessage = $lastException
+                        ? $this->redactErrorMessage($lastException->getMessage())
+                        : 'Unknown error';
+                }
+            }
+            $this->logError($errorMessage);
+        }
+
+        $summary = [
+            'attempt_number' => $attempt,
+            'max_attempts' => $this->retryCount + 1,
+            'http_status' => $statusCode,
+            'retry_delay_ms' => (int) round($lastRetryDelaySeconds * 1000),
+            'retry_after_used' => $lastRetryAfterUsed,
+            'retry_after_seconds' => $lastRetryAfterSeconds !== null ? round($lastRetryAfterSeconds, 3) : null,
+            'retry_after_capped' => $lastRetryAfterCapped,
+            'cooldown_registered_ms' => $lastCooldownRegisteredMs,
+            'shared_cooldown_active' => $anyCooldownActive,
+            'retry_budget_exceeded' => $retryBudgetExceeded,
+            'attempts' => $attemptHistory,
+        ];
+
+        $this->scannerLogger->logApiCall(
+            $endpoint,
+            'GET',
+            $params,
+            null,
+            $statusCode,
+            $response ? $response->body() : null,
+            $durationMs,
+            $symbol,
+            $batchNumber,
+            $stage,
+            $errorMessage,
+            $summary
+        );
+
+        $this->logMarketData([
+            'stock_scan_id' => $scanId,
+            'endpoint' => $endpoint,
+            'request_method' => 'GET',
+            'status_code' => $statusCode,
+            'duration_ms' => $durationMs,
+            'symbols_requested' => $symbolsRequested,
+            'is_success' => $isSuccess,
+            'error_message' => $errorMessage,
+            'metadata' => array_merge($extraMetadata, $summary),
+        ]);
+
+        if (!$isSuccess) {
+            $status = match (true) {
+                in_array($statusCode, [401, 403], true) => 'AUTH_REQUIRED',
+                $statusCode === 429 => 'RATE_LIMITED',
+                default => 'ERROR',
+            };
+
+            if ($status === 'AUTH_REQUIRED') {
+                ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
+            }
+
+            return [
+                'success' => false,
+                'status' => $status,
+                'status_code' => $statusCode,
+                'message' => $errorMessage,
+                'response' => $response,
+                'summary' => $summary,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'status' => 'OK',
+            'status_code' => $statusCode,
+            'message' => null,
+            'response' => $response,
+            'summary' => $summary,
+        ];
     }
 
     protected function validateBoundedInt(string $key, mixed $rawValue, int $min, int $max, int $default): int
@@ -303,7 +763,7 @@ class GrowwMarketDataProvider
                 }
             }
 
-            $errorMsg = $this->extractErrorMessage($response);
+            $errorMsg = $this->redactErrorMessage($this->extractErrorMessage($response));
 
             // Give user friendly instructions if session approval is required on Groww
             if (stripos($errorMsg, 'approval required') !== false || stripos($errorMsg, 'Session approval') !== false) {
@@ -325,7 +785,7 @@ class GrowwMarketDataProvider
             if ($heartbeat !== null) {
                 $heartbeat();
             }
-            $msg = (string) $e->getMessage();
+            $msg = $this->redactErrorMessage((string) $e->getMessage());
             $this->logError("Exception during Groww token generation: {$msg}");
             ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
             ScanSetting::set('groww_last_api_error', substr($msg, 0, 500), 'market_data');
@@ -478,9 +938,6 @@ class GrowwMarketDataProvider
             ];
         }
 
-        $this->rateLimiter->throttle($heartbeat);
-
-        $startTime = microtime(true);
         $endpoint = '/v1/live-data/quote';
         $params = [
             'exchange' => $exchange,
@@ -488,113 +945,40 @@ class GrowwMarketDataProvider
             'trading_symbol' => $symbol,
         ];
 
-        $attempt = 0;
-        $response = null;
-        $lastException = null;
-
-        while ($attempt <= $this->retryCount) {
-            $attempt++;
-            $response = null;
-            $lastException = null;
-            try {
-                $response = $this->client()->get($endpoint, $params);
-            } catch (Throwable $e) {
-                $lastException = $e;
-            }
-
-            if ($heartbeat !== null) {
-                $heartbeat();
-            }
-
-            if ($response) {
-                if ($response->successful()) {
-                    break;
-                }
-                // Do not retry 401/403 auth errors or 404
-                if (in_array($response->status(), [401, 403, 404])) {
-                    break;
-                }
-                // Rate limited (429) or 5xx: brief pause then retry (skip sleep on final attempt)
-                if ($response->status() === 429 || $response->serverError()) {
-                    if ($attempt > $this->retryCount) {
-                        break;
-                    }
-                    usleep(200000 * $attempt);
-                } else {
-                    break;
-                }
-            } else {
-                if ($attempt > $this->retryCount) {
-                    break;
-                }
-                usleep(200000 * $attempt);
-            }
-        }
-
-        $durationMs = (int) round((microtime(true) - $startTime) * 1000);
-        $statusCode = $response ? $response->status() : 0;
-        $isSuccess = $response ? $response->successful() : false;
-        $errorMessage = null;
-
-        if (!$isSuccess) {
-            $errorMessage = $response ? "HTTP {$response->status()}: " . substr($response->body(), 0, 200) : ($lastException ? $lastException->getMessage() : 'Unknown error');
-            $this->logError($errorMessage);
-        }
-
-        $this->scannerLogger->logApiCall(
-            $endpoint,
-            'GET',
-            $params,
-            null,
-            $statusCode,
-            $response ? $response->body() : null,
-            $durationMs,
-            $symbol,
-            null,
-            null,
-            $errorMessage
+        $result = $this->executeAuthenticatedRequest(
+            endpoint: $endpoint,
+            params: $params,
+            symbol: $symbol,
+            batchNumber: null,
+            stage: null,
+            symbolsRequested: 1,
+            scanId: $scanId,
+            extraMetadata: ['symbol' => $symbol, 'segment' => $segment, 'exchange' => $exchange],
+            heartbeat: $heartbeat,
+            nonRetryableStatuses: [401, 403, 404]
         );
 
-        $this->logMarketData([
-            'stock_scan_id' => $scanId,
-            'endpoint' => $endpoint,
-            'request_method' => 'GET',
-            'status_code' => $statusCode,
-            'duration_ms' => $durationMs,
-            'symbols_requested' => 1,
-            'is_success' => $isSuccess,
-            'error_message' => $errorMessage,
-            'metadata' => ['symbol' => $symbol, 'segment' => $segment, 'exchange' => $exchange],
-        ]);
-
-        if (!$isSuccess) {
-            $status = 'ERROR';
-            if ($statusCode === 401 || $statusCode === 403) {
-                $status = 'AUTH_REQUIRED';
-                ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
-            } elseif ($statusCode === 429) {
-                $status = 'RATE_LIMITED';
-            }
+        if (!$result['success'] || !$result['response']) {
             return [
                 'success' => false,
-                'status' => $status,
-                'status_code' => $statusCode,
-                'message' => $errorMessage,
+                'status' => $result['status'],
+                'status_code' => $result['status_code'],
+                'message' => $result['message'],
                 'data' => null,
             ];
         }
 
-        $json = $response->json();
+        $json = $result['response']->json();
         if (!is_array($json)) {
             return [
                 'success' => false,
                 'status' => 'INVALID_PAYLOAD',
+                'status_code' => $result['status_code'],
                 'message' => 'Groww returned invalid JSON payload.',
                 'data' => null,
             ];
         }
 
-        // Validate documented fields
         $data = $this->normalizeQuoteData($json, $symbol);
 
         ScanSetting::set('groww_last_connection_status', 'CONNECTED', 'market_data');
@@ -603,7 +987,7 @@ class GrowwMarketDataProvider
         return [
             'success' => true,
             'status' => 'OK',
-            'status_code' => $statusCode,
+            'status_code' => $result['status_code'],
             'data' => $data,
         ];
     }
@@ -691,16 +1075,25 @@ class GrowwMarketDataProvider
                 'status' => $tokenCheck['status'],
                 'message' => $tokenCheck['message'],
                 'data' => [],
+                'total_batches' => 0,
+                'failed_batches' => 0,
+                'errors' => [],
             ];
         }
 
         $unique = array_values(array_unique(array_filter($symbols)));
         $chunks = array_chunk($unique, 50); // Groww max 50 per batch
+        $totalBatches = count($chunks);
         $allResults = [];
+        $failedBatches = 0;
+        $batchErrors = [];
+        $lastFailStatus = 'ERROR';
 
         foreach ($chunks as $chunkIndex => $chunk) {
-            $this->rateLimiter->throttle($heartbeat);
-            $startTime = microtime(true);
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
             $endpoint = '/v1/live-data/ltp';
             $formattedSymbols = array_map(function ($s) use ($exchange) {
                 return str_starts_with($s, $exchange . '_') ? $s : ($exchange . '_' . $s);
@@ -710,69 +1103,79 @@ class GrowwMarketDataProvider
                 'exchange_symbols' => implode(',', $formattedSymbols),
             ];
 
-            try {
-                $response = $this->client()->get($endpoint, $params);
-                if ($heartbeat !== null) {
-                    $heartbeat();
-                }
-                $durationMs = (int) round((microtime(true) - $startTime) * 1000);
-                $isSuccess = $response->successful();
-                $statusCode = $response->status();
+            $result = $this->executeAuthenticatedRequest(
+                endpoint: $endpoint,
+                params: $params,
+                symbol: null,
+                batchNumber: $chunkIndex + 1,
+                stage: null,
+                symbolsRequested: count($chunk),
+                scanId: $scanId,
+                extraMetadata: ['batch_number' => $chunkIndex + 1, 'segment' => $segment, 'exchange' => $exchange],
+                heartbeat: $heartbeat
+            );
 
-                $this->scannerLogger->logApiCall(
-                    $endpoint,
-                    'GET',
-                    $params,
-                    null,
-                    $statusCode,
-                    $response->body(),
-                    $durationMs,
-                    null,
-                    $chunkIndex + 1,
-                    null,
-                    $isSuccess ? null : substr($response->body(), 0, 200)
-                );
-
-                $this->logMarketData([
-                    'stock_scan_id' => $scanId,
-                    'endpoint' => $endpoint,
-                    'request_method' => 'GET',
-                    'status_code' => $statusCode,
-                    'duration_ms' => $durationMs,
-                    'symbols_requested' => count($chunk),
-                    'is_success' => $isSuccess,
-                    'error_message' => $isSuccess ? null : substr($response->body(), 0, 200),
-                ]);
-
-                if ($isSuccess) {
-                    $json = $response->json();
-                    $data = (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
-                    if (is_array($data)) {
-                        foreach ($data as $key => $item) {
-                            $cleanSymbol = str_replace($exchange . '_', '', (string) $key);
-                            if (is_numeric($item)) {
-                                $allResults[$cleanSymbol] = ['trading_symbol' => $cleanSymbol, 'last_price' => (float) $item];
-                            } elseif (is_array($item)) {
-                                $sym = $item['trading_symbol'] ?? $cleanSymbol;
-                                $allResults[$sym] = $item;
-                            }
-                        }
-                    }
+            if (!$result['success'] || !$result['response']) {
+                $failedBatches++;
+                $lastFailStatus = $result['status'];
+                $batchErrors[$chunkIndex] = $result['message'] ?: "Batch " . ($chunkIndex + 1) . " failed";
+                if ($result['status'] === 'AUTH_REQUIRED') {
+                    break;
                 }
-            } catch (RecoveryLockException $e) {
-                throw $e;
-            } catch (Throwable $e) {
-                if ($heartbeat !== null) {
-                    $heartbeat();
-                }
-                $this->logError($e->getMessage());
+                continue;
             }
+
+            $json = $result['response']->json();
+            $data = (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
+            if (!is_array($data)) {
+                $failedBatches++;
+                $lastFailStatus = 'INVALID_PAYLOAD';
+                $batchErrors[$chunkIndex] = "Batch " . ($chunkIndex + 1) . " returned invalid JSON payload.";
+                continue;
+            }
+
+            $exchangePrefix = $exchange . '_';
+            foreach ($data as $key => $item) {
+                $keyStr = (string) $key;
+                $cleanSymbol = str_starts_with($keyStr, $exchangePrefix)
+                    ? substr($keyStr, strlen($exchangePrefix))
+                    : $keyStr;
+                if (is_numeric($item)) {
+                    $allResults[$cleanSymbol] = ['trading_symbol' => $cleanSymbol, 'last_price' => (float) $item];
+                } elseif (is_array($item)) {
+                    $sym = $item['trading_symbol'] ?? $cleanSymbol;
+                    $allResults[$sym] = $item;
+                }
+            }
+        }
+
+        if ($failedBatches > 0) {
+            $status = count($allResults) > 0 ? 'PARTIAL_FAILURE' : $lastFailStatus;
+            $message = sprintf(
+                'Bulk LTP completed with %d/%d failed batch(es): %s',
+                $failedBatches,
+                $totalBatches,
+                implode('; ', array_slice($batchErrors, 0, 3))
+            );
+
+            return [
+                'success' => false,
+                'status' => $status,
+                'message' => $message,
+                'data' => $allResults,
+                'total_batches' => $totalBatches,
+                'failed_batches' => $failedBatches,
+                'errors' => $batchErrors,
+            ];
         }
 
         return [
             'success' => true,
             'status' => 'OK',
             'data' => $allResults,
+            'total_batches' => $totalBatches,
+            'failed_batches' => 0,
+            'errors' => [],
         ];
     }
 
@@ -805,9 +1208,6 @@ class GrowwMarketDataProvider
             ];
         }
 
-        $this->rateLimiter->throttle($heartbeat);
-
-        $startMs = microtime(true);
         $endpoint = '/v1/historical/candles';
         $params = [
             'exchange' => $exchange,
@@ -818,118 +1218,41 @@ class GrowwMarketDataProvider
             'candle_interval' => $candleInterval,
         ];
 
-        $attempt = 0;
-        $response = null;
-        $lastException = null;
-
-        while ($attempt <= $this->retryCount) {
-            $attempt++;
-            $response = null;
-            $lastException = null;
-            try {
-                $response = $this->client()->get($endpoint, $params);
-            } catch (Throwable $e) {
-                $lastException = $e;
-            }
-
-            if ($heartbeat !== null) {
-                $heartbeat();
-            }
-
-            if ($response) {
-                if ($response->successful()) {
-                    break;
-                }
-                if (in_array($response->status(), [400, 401, 403, 404])) {
-                    break;
-                }
-                if ($response->status() === 429 || $response->serverError()) {
-                    if ($attempt > $this->retryCount) {
-                        break;
-                    }
-                    usleep(200000 * $attempt);
-                } else {
-                    break;
-                }
-            } else {
-                if ($attempt > $this->retryCount) {
-                    break;
-                }
-                usleep(200000 * $attempt);
-            }
-        }
-
-        $durationMs = (int) round((microtime(true) - $startMs) * 1000);
-        $statusCode = $response ? $response->status() : 0;
-        $isSuccess = $response ? $response->successful() : false;
-        $errorMessage = null;
-
-        if (!$isSuccess) {
-            $errorMessage = $response
-                ? "HTTP {$response->status()}: " . substr($response->body(), 0, 200)
-                : ($lastException ? $lastException->getMessage() : 'Unknown error');
-            $this->logError($errorMessage);
-        }
-
-        $this->scannerLogger->logApiCall(
-            $endpoint,
-            'GET',
-            $params,
-            null,
-            $statusCode,
-            $response ? $response->body() : null,
-            $durationMs,
-            $growwSymbol,
-            null,
-            'INTRADAY_HISTORICAL_CANDLES',
-            $errorMessage
-        );
-
-        $this->logMarketData([
-            'stock_scan_id' => $scanId,
-            'endpoint' => $endpoint,
-            'request_method' => 'GET',
-            'status_code' => $statusCode,
-            'duration_ms' => $durationMs,
-            'symbols_requested' => 1,
-            'is_success' => $isSuccess,
-            'error_message' => $errorMessage,
-            'metadata' => [
+        $result = $this->executeAuthenticatedRequest(
+            endpoint: $endpoint,
+            params: $params,
+            symbol: $growwSymbol,
+            batchNumber: null,
+            stage: 'INTRADAY_HISTORICAL_CANDLES',
+            symbolsRequested: 1,
+            scanId: $scanId,
+            extraMetadata: [
                 'groww_symbol' => $growwSymbol,
                 'segment' => $segment,
                 'exchange' => $exchange,
                 'candle_interval' => $candleInterval,
             ],
-        ]);
+            heartbeat: $heartbeat
+        );
 
-        if (!$isSuccess) {
-            $status = match (true) {
-                in_array($statusCode, [401, 403]) => 'AUTH_REQUIRED',
-                $statusCode === 429 => 'RATE_LIMITED',
-                default => 'ERROR',
-            };
-
-            if ($status === 'AUTH_REQUIRED') {
-                ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
-            }
-
+        if (!$result['success'] || !$result['response']) {
             return [
                 'success' => false,
-                'status' => $status,
-                'status_code' => $statusCode,
-                'message' => $errorMessage,
+                'status' => $result['status'],
+                'status_code' => $result['status_code'],
+                'message' => $result['message'],
                 'candles' => [],
             ];
         }
 
-        $json = $response->json();
+        $json = $result['response']->json();
         $payload = (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
         $rawCandles = (isset($payload['candles']) && is_array($payload['candles'])) ? $payload['candles'] : [];
 
         return [
             'success' => true,
             'status' => 'OK',
-            'status_code' => $statusCode,
+            'status_code' => $result['status_code'],
             'candles' => $rawCandles,
             'raw' => $json,
         ];
@@ -950,8 +1273,6 @@ class GrowwMarketDataProvider
             return null;
         }
 
-        $this->rateLimiter->throttle($heartbeat);
-        $startTime = microtime(true);
         $endpoint = '/v1/live-data/ohlc';
         $formattedSymbol = str_starts_with($symbol, $exchange . '_') ? $symbol : ($exchange . '_' . $symbol);
         $params = [
@@ -961,54 +1282,28 @@ class GrowwMarketDataProvider
             'exchange_symbols' => $formattedSymbol,
         ];
 
-        try {
-            $response = $this->client()->get($endpoint, $params);
-            if ($heartbeat !== null) {
-                $heartbeat();
-            }
-            $durationMs = (int) round((microtime(true) - $startTime) * 1000);
-            $isSuccess = $response->successful();
-            $statusCode = $response->status();
+        $result = $this->executeAuthenticatedRequest(
+            endpoint: $endpoint,
+            params: $params,
+            symbol: $symbol,
+            batchNumber: null,
+            stage: null,
+            symbolsRequested: 1,
+            scanId: $scanId,
+            extraMetadata: ['symbol' => $symbol, 'segment' => $segment, 'exchange' => $exchange],
+            heartbeat: $heartbeat
+        );
 
-            $this->scannerLogger->logApiCall(
-                $endpoint,
-                'GET',
-                $params,
-                null,
-                $statusCode,
-                $response->body(),
-                $durationMs,
-                $symbol,
-                null,
-                null,
-                $isSuccess ? null : substr($response->body(), 0, 200)
-            );
-
-            $this->logMarketData([
-                'stock_scan_id' => $scanId,
-                'endpoint' => $endpoint,
-                'request_method' => 'GET',
-                'status_code' => $statusCode,
-                'duration_ms' => $durationMs,
-                'symbols_requested' => 1,
-                'is_success' => $isSuccess,
-                'error_message' => $isSuccess ? null : substr($response->body(), 0, 200),
-            ]);
-
-            if ($isSuccess) {
-                $json = $response->json();
-                return (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
-            }
-            return null;
-        } catch (RecoveryLockException $e) {
-            throw $e;
-        } catch (Throwable $e) {
-            if ($heartbeat !== null) {
-                $heartbeat();
-            }
-            $this->logError($e->getMessage());
+        if (!$result['success'] || !$result['response']) {
             return null;
         }
+
+        $json = $result['response']->json();
+        if (!is_array($json)) {
+            return null;
+        }
+
+        return (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
     }
 
     /**
@@ -1195,7 +1490,10 @@ class GrowwMarketDataProvider
         }
 
         ScanSetting::set('groww_last_connection_status', $quoteRes['status'], 'market_data');
-        ScanSetting::set('groww_last_api_error', $quoteRes['message'], 'market_data');
+        $lastErrorMsg = is_string($quoteRes['message'] ?? null)
+            ? substr($this->redactErrorMessage($quoteRes['message']), 0, 500)
+            : null;
+        ScanSetting::set('groww_last_api_error', $lastErrorMsg, 'market_data');
 
         return [
             'success' => false,
@@ -1204,18 +1502,34 @@ class GrowwMarketDataProvider
         ];
     }
 
+    protected function redactErrorMessage(string $message): string
+    {
+        if ($message === '') {
+            return '';
+        }
+
+        $redacted = $this->scannerLogger->redactSensitiveData($message);
+
+        return is_string($redacted) ? $redacted : $message;
+    }
+
     protected function logMarketData(array $attributes): void
     {
+        if (isset($attributes['error_message']) && is_string($attributes['error_message'])) {
+            $attributes['error_message'] = $this->redactErrorMessage($attributes['error_message']);
+        }
+
         try {
             MarketDataLog::create($attributes);
         } catch (Throwable $e) {
-            Log::warning('Failed to write market data log: ' . $e->getMessage());
+            Log::warning('Failed to write market data log: ' . $this->redactErrorMessage($e->getMessage()));
         }
     }
 
     protected function logError(string $message): void
     {
-        ScanSetting::set('groww_last_api_error', substr($message, 0, 500), 'market_data');
-        Log::error("[GrowwProvider] {$message}");
+        $safeMessage = $this->redactErrorMessage($message);
+        ScanSetting::set('groww_last_api_error', substr($safeMessage, 0, 500), 'market_data');
+        Log::error("[GrowwProvider] {$safeMessage}");
     }
 }

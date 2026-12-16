@@ -86,15 +86,17 @@ class ScannerLogger
         ?string $symbol = null,
         ?int $batchNumber = null,
         ?string $stage = null,
-        ?string $message = null
+        ?string $message = null,
+        ?array $summary = null
     ): ?ScannerExecutionLog {
         $stage = $stage ?? $this->currentStage;
         $redactedParams = $parameters ? $this->redactSensitiveData($parameters) : null;
         $redactedPayload = $payload ? $this->redactSensitiveData($payload) : null;
+        $redactedSummary = $summary ? $this->redactSensitiveData($summary) : null;
 
         $responseString = null;
         if (is_string($rawResponse)) {
-            $responseString = $rawResponse;
+            $responseString = (string) $this->redactSensitiveData($rawResponse);
         } elseif (is_array($rawResponse) || is_object($rawResponse)) {
             $responseString = json_encode($this->redactSensitiveData((array) $rawResponse), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
         }
@@ -112,7 +114,9 @@ class ScannerLogger
         }
 
         $logLevel = ($responseStatus >= 200 && $responseStatus < 300) ? 'INFO' : ($responseStatus === 429 ? 'WARNING' : 'ERROR');
-        $msg = $message ?? sprintf('%s %s returned HTTP %s in %dms', $httpMethod, $endpoint, (string) $responseStatus, $durationMs);
+        $msg = (string) $this->redactSensitiveData(
+            $message ?? sprintf('%s %s returned HTTP %s in %dms', $httpMethod, $endpoint, (string) $responseStatus, $durationMs)
+        );
 
         return $this->createLogEntry([
             'scan_id' => $this->currentScanId,
@@ -126,6 +130,7 @@ class ScannerLogger
             'request_payload' => $redactedPayload,
             'response_status' => $responseStatus,
             'response_payload' => $responseString,
+            'processing_summary' => $redactedSummary,
             'duration_ms' => $durationMs,
             'symbol' => $symbol,
             'batch_number' => $batchNumber,
@@ -144,8 +149,8 @@ class ScannerLogger
 
         if ($exception instanceof Throwable) {
             $exceptionClass = get_class($exception);
-            $exceptionMessage = $exception->getMessage();
-            $stackTrace = $exception->getTraceAsString();
+            $exceptionMessage = (string) $this->redactSensitiveData($exception->getMessage());
+            $stackTrace = (string) $this->redactSensitiveData($exception->getTraceAsString());
         }
 
         $symbol = $context['symbol'] ?? null;
@@ -162,7 +167,9 @@ class ScannerLogger
         $responsePayload = null;
         if (isset($context['response'])) {
             $resp = $context['response'];
-            $responsePayload = is_string($resp) ? $resp : json_encode($this->redactSensitiveData((array) $resp), JSON_PRETTY_PRINT);
+            $responsePayload = is_string($resp)
+                ? (string) $this->redactSensitiveData($resp)
+                : json_encode($this->redactSensitiveData((array) $resp), JSON_PRETTY_PRINT);
         }
 
         return $this->createLogEntry([
@@ -170,7 +177,7 @@ class ScannerLogger
             'execution_stage' => $stage,
             'log_level' => strtoupper($level),
             'log_category' => strtoupper($category),
-            'message' => $message,
+            'message' => (string) $this->redactSensitiveData($message),
             'endpoint' => $endpoint,
             'http_method' => $httpMethod ? strtoupper($httpMethod) : null,
             'request_parameters' => $requestParameters,
@@ -227,8 +234,18 @@ class ScannerLogger
         }
 
         if (is_string($data)) {
-            // Check for Bearer token patterns
-            $redacted = preg_replace('/Bearer\s+[A-Za-z0-9_\-\.]+/i', 'Bearer [REDACTED_TOKEN]', $data);
+            // Check for Bearer tokens, Authorization headers, sensitive JSON fields, or query params
+            $redacted = preg_replace('/Bearer\s+[A-Za-z0-9_\-\.\/\+\=]+/i', 'Bearer [REDACTED_TOKEN]', $data);
+            $redacted = preg_replace(
+                '/("?(?:authorization|api_key|apikey|api_secret|apisecret|totp_secret|totpsecret|access_token|password|secret)"?\s*:\s*")([^"]*)(")/i',
+                '$1[REDACTED]$3',
+                $redacted
+            );
+            $redacted = preg_replace(
+                '/\b(access_token|api_key|api_secret|totp_secret|password)=([^\s&]+)/i',
+                '$1=[REDACTED]',
+                $redacted
+            );
             return $redacted;
         }
 

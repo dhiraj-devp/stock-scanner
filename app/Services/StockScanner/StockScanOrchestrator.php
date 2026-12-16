@@ -236,7 +236,9 @@ class StockScanOrchestrator
         $this->logger->setStage(StockScan::STAGE_2_AUTH_VALIDATION);
 
         if (!$isTestingWithMocks) {
-            $tokenCheck = $this->provider->checkTokenStatus();
+            $tokenCheck = $this->activeScanHeartbeat !== null
+                ? $this->provider->checkTokenStatus($this->activeScanHeartbeat)
+                : $this->provider->checkTokenStatus();
             if (!$tokenCheck['valid']) {
                 $scan->update([
                     'scan_status' => 'blocked',

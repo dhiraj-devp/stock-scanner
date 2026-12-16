@@ -1902,4 +1902,79 @@ class IntradayQueueReliabilityTest extends TestCase
 
         Carbon::setTestNow();
     }
+
+    public function test_cycle_and_finalize_jobs_renew_overlap_lease_past_270s(): void
+    {
+        config(['queue.default' => 'database', 'cache.default' => 'database']);
+        $baseNow = Carbon::parse("{$this->tradingDate} 10:55:00", 'Asia/Kolkata');
+        Carbon::setTestNow($baseNow);
+
+        $session = $this->seedCompletePreviousDayLevels($this->tradingDate);
+        $session->update(['market_direction' => 'BULLISH']);
+
+        $cycleKey = IntradayRecover::INTRADAY_CYCLE_OVERLAP_KEY_PREFIX . $this->tradingDate;
+        $cycleDbKey = Cache::store('database')->getPrefix() . $cycleKey;
+        $processRenewedPast270 = false;
+        $finalizeRenewedPast270 = false;
+
+        $procMock = $this->createMock(IntradaySignalProcessor::class);
+        $procMock->expects($this->once())
+            ->method('processCycle')
+            ->willReturnCallback(function ($sess, $asOf, $c, $d, $heartbeat) use (&$processRenewedPast270, $cycleKey, $cycleDbKey) {
+                $this->assertNotNull($heartbeat, 'ProcessIntradayCandlesAndStrategiesJob must forward a renewable heartbeat.');
+                $initial = (int) DB::table('cache_locks')->where('key', $cycleDbKey)->value('expiration');
+
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(180));
+                $heartbeat();
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(150)); // +330s > 270s TTL
+                $heartbeat();
+
+                $renewed = (int) DB::table('cache_locks')->where('key', $cycleDbKey)->value('expiration');
+                $probe = Cache::store('database')->lock($cycleKey, 270);
+                $blocked = !$probe->get();
+                if (!$blocked) {
+                    $probe->release();
+                }
+
+                $processRenewedPast270 = $renewed > $initial && $blocked;
+                return ['status' => 'PROCESSED'];
+            });
+        $this->app->instance(IntradaySignalProcessor::class, $procMock);
+
+        dispatch(new ProcessIntradayCandlesAndStrategiesJob($this->tradingDate, "{$this->tradingDate} 10:55:00"));
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+        $this->assertTrue($processRenewedPast270);
+
+        $finMock = $this->createMock(IntradaySessionFinalizer::class);
+        $finMock->expects($this->once())
+            ->method('finalize')
+            ->willReturnCallback(function ($sess, $c, $d, $heartbeat) use (&$finalizeRenewedPast270, $cycleKey, $cycleDbKey) {
+                $this->assertNotNull($heartbeat, 'FinalizeIntradaySessionJob must forward a renewable heartbeat.');
+                $initial = (int) DB::table('cache_locks')->where('key', $cycleDbKey)->value('expiration');
+
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(180));
+                $heartbeat();
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(150));
+                $heartbeat();
+
+                $renewed = (int) DB::table('cache_locks')->where('key', $cycleDbKey)->value('expiration');
+                $probe = Cache::store('database')->lock($cycleKey, 270);
+                $blocked = !$probe->get();
+                if (!$blocked) {
+                    $probe->release();
+                }
+
+                $finalizeRenewedPast270 = $renewed > $initial && $blocked;
+                return ['status' => 'COMPLETED'];
+            });
+        $this->app->instance(IntradaySessionFinalizer::class, $finMock);
+
+        dispatch(new FinalizeIntradaySessionJob($this->tradingDate));
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+        $this->assertTrue($finalizeRenewedPast270);
+
+        Carbon::setTestNow();
+    }
 }

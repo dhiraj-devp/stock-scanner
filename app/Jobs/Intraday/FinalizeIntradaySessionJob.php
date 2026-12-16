@@ -2,11 +2,13 @@
 
 namespace App\Jobs\Intraday;
 
+use App\Jobs\Intraday\Middleware\RenewableWithoutOverlapping;
 use App\Models\IntradayAutomationLog;
 use App\Models\IntradayTradingSession;
 use App\Services\Intraday\IncompleteInitializationException;
 use App\Services\Intraday\IntradaySessionFinalizer;
 use App\Services\Intraday\IntradaySessionManager;
+use App\Services\Intraday\RenewableLock;
 use Carbon\Carbon;
 use DateTime;
 use Illuminate\Bus\Queueable;
@@ -27,6 +29,7 @@ class FinalizeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
     public int $uniqueFor = 300;
 
     public string $tradingDate;
+    protected ?RenewableLock $overlapLease = null;
 
     public function __construct(?string $tradingDate = null)
     {
@@ -44,10 +47,15 @@ class FinalizeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
         return now()->addMinutes(15);
     }
 
+    public function setOverlapLease(?RenewableLock $lease): void
+    {
+        $this->overlapLease = $lease;
+    }
+
     public function middleware(): array
     {
         return [
-            (new WithoutOverlapping('intraday_cycle_' . $this->tradingDate))->shared()->releaseAfter(10)->expireAfter(270),
+            (new RenewableWithoutOverlapping('intraday_cycle_' . $this->tradingDate))->shared()->releaseAfter(10)->expireAfter(270),
         ];
     }
 
@@ -78,7 +86,13 @@ class FinalizeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
             $session = $sessionManager->requireInitializedSession($this->tradingDate, true);
             $log->update(['intraday_session_id' => $session->id]);
 
-            $result = $finalizer->finalize($session);
+            $heartbeat = ($this->overlapLease !== null && $this->overlapLease->canRenew())
+                ? fn () => $this->overlapLease->renewOrFail()
+                : null;
+
+            $result = $heartbeat !== null
+                ? $finalizer->finalize($session, null, null, $heartbeat)
+                : $finalizer->finalize($session);
             $log->update([
                 'status' => $result['status'] === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',
                 'completed_at' => Carbon::now('Asia/Kolkata'),
