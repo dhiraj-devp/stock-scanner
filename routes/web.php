@@ -3,6 +3,7 @@
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\HistoryController;
+use App\Http\Controllers\IntradayController;
 use App\Http\Controllers\LogViewerController;
 use App\Http\Controllers\SettingsController;
 use App\Http\Middleware\EnsureAdmin;
@@ -34,6 +35,10 @@ Route::middleware(['auth', EnsureAdmin::class])->group(function () {
 
     // Historical Scans
     Route::get('/history', [HistoryController::class, 'index'])->name('history');
+
+    // Intraday Signal Strategies & Matching
+    Route::get('/intraday', [IntradayController::class, 'index'])->name('intraday.index');
+    Route::get('/intraday/status', [IntradayController::class, 'status'])->name('intraday.status');
 
     // Integration Settings & Diagnostics
     Route::get('/settings', [SettingsController::class, 'index'])->name('settings');

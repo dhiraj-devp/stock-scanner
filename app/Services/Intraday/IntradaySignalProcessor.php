@@ -1,0 +1,111 @@
+<?php
+
+namespace App\Services\Intraday;
+
+use App\Models\IntradayPreviousDayLevel;
+use App\Models\IntradayTradingSession;
+use Carbon\Carbon;
+
+class IntradaySignalProcessor
+{
+    protected IntradaySessionManager $sessionManager;
+    protected PreviousTradingDayLevelService $levelService;
+    protected IntradayCandleService $candleService;
+    protected IntradayStrategy1FirstCandleBreakout $strategy1;
+    protected IntradayStrategy2InsideCandle $strategy2;
+    protected IntradayStrategy3VolumeReversal $strategy3;
+    protected IntradayStockMatchingService $matchingService;
+
+    public function __construct(
+        ?IntradaySessionManager $sessionManager = null,
+        ?PreviousTradingDayLevelService $levelService = null,
+        ?IntradayCandleService $candleService = null,
+        ?IntradayStrategy1FirstCandleBreakout $strategy1 = null,
+        ?IntradayStrategy2InsideCandle $strategy2 = null,
+        ?IntradayStrategy3VolumeReversal $strategy3 = null,
+        ?IntradayStockMatchingService $matchingService = null
+    ) {
+        $this->sessionManager = $sessionManager ?? app(IntradaySessionManager::class);
+        $this->levelService = $levelService ?? app(PreviousTradingDayLevelService::class);
+        $this->candleService = $candleService ?? app(IntradayCandleService::class);
+        $this->strategy1 = $strategy1 ?? app(IntradayStrategy1FirstCandleBreakout::class);
+        $this->strategy2 = $strategy2 ?? app(IntradayStrategy2InsideCandle::class);
+        $this->strategy3 = $strategy3 ?? app(IntradayStrategy3VolumeReversal::class);
+        $this->matchingService = $matchingService ?? app(IntradayStockMatchingService::class);
+    }
+
+    /**
+     * Execute one intraday monitoring cycle up to $asOfIst (defaults to now in Asia/Kolkata).
+     *
+     * @return array<string, mixed>
+     */
+    public function processCycle(
+        IntradayTradingSession $session,
+        ?Carbon $asOfIst = null,
+        ?array $injectedCandles = null,
+        ?array $injectedDailyCandles = null
+    ): array {
+        $nowIst = ($asOfIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
+        $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
+
+        if ($session->session_status === IntradayTradingSession::STATUS_SKIPPED) {
+            return [
+                'status' => 'SKIPPED',
+                'message' => $session->status_reason ?: 'Session skipped (holiday or weekend).',
+            ];
+        }
+
+        if ($session->session_status === IntradayTradingSession::STATUS_COMPLETED) {
+            return [
+                'status' => 'COMPLETED',
+                'message' => 'Intraday session is already finalized.',
+            ];
+        }
+
+        // Ensure previous trading day High/Low levels exist
+        if (!IntradayPreviousDayLevel::where('trading_date', $tradingDate)->exists()) {
+            $this->levelService->syncForSession($session, $injectedDailyCandles);
+        }
+
+        // Collect completed 5-minute OHLCV candles
+        $candleResult = $this->candleService->collectCompletedCandles($session, $nowIst, $injectedCandles);
+
+        $s1Result = null;
+        $s2Result = null;
+        $s3Result = null;
+
+        $time0925 = Carbon::parse($tradingDate . ' 09:25:00', 'Asia/Kolkata');
+        $time0935 = Carbon::parse($tradingDate . ' 09:35:00', 'Asia/Kolkata');
+
+        // Strategy 1 evaluates once after 09:20-09:25 closes
+        if ($nowIst->gte($time0925)) {
+            $s1Result = $this->strategy1->evaluateSession($session, $nowIst);
+        }
+
+        // Strategy 2 evaluates every completed 5-min candle from 09:20-09:25 until 11:00
+        if ($nowIst->gte($time0925)) {
+            $s2Result = $this->strategy2->evaluateSession($session, $nowIst);
+        }
+
+        // Strategy 3 starts monitoring at 09:30 (first candle 09:30-09:35 completes at 09:35)
+        if ($nowIst->gte($time0935)) {
+            $s3Result = $this->strategy3->evaluateSession($session, $nowIst);
+        }
+
+        // Match qualifying signals against immutable 09:30 final snapshot (when created)
+        $matchResult = $this->matchingService->matchSession($session);
+
+        $session->update([
+            'last_processed_candle_at' => $candleResult['latest_candle_end'] ?? $session->last_processed_candle_at,
+        ]);
+
+        return [
+            'status' => 'PROCESSED',
+            'candles' => $candleResult,
+            'strategy_1' => $s1Result,
+            'strategy_2' => $s2Result,
+            'strategy_3' => $s3Result,
+            'matching' => $matchResult,
+        ];
+    }
+}

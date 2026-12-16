@@ -115,6 +115,10 @@ class SettingsController extends Controller
             'groww_api_rate_limit_per_sec' => ['required', 'integer', 'min:1', 'max:20'],
             'groww_api_rate_limit_per_min' => ['required', 'integer', 'min:10', 'max:600'],
 
+            // H. Intraday Signal Strategies
+            'intraday_strategy1_combined_formula' => ['nullable', 'in:PENDING_CONFIRMATION,NET_C1_OPEN_TO_C2_CLOSE,SUM_OF_CANDLE_MOVES'],
+            'intraday_market_direction_mode' => ['nullable', 'in:SYNC_SCHEDULED_SCANS_LOCK_0930,FIXED_FIRST_SCAN_0920,REFRESH_EVERY_5_MIN'],
+
             // Sectors config
             'sectors' => ['nullable', 'array'],
         ]);
@@ -159,6 +163,8 @@ class SettingsController extends Controller
             'schedule_timezone',
             'groww_api_rate_limit_per_sec',
             'groww_api_rate_limit_per_min',
+            'intraday_strategy1_combined_formula',
+            'intraday_market_direction_mode',
         ];
 
         foreach ($scalarFields as $sf) {

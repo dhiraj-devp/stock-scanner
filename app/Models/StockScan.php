@@ -44,6 +44,8 @@ class StockScan extends Model
         'scan_reference',
         'scan_date',
         'scan_type',
+        'scheduled_slot',
+        'scheduled_at',
         'scan_status',
         'execution_stage',
         'current_batch',
@@ -81,6 +83,7 @@ class StockScan extends Model
     {
         return [
             'scan_date' => 'date',
+            'scheduled_at' => 'datetime',
             'current_batch' => 'integer',
             'total_batches' => 'integer',
             'processed_symbols_count' => 'integer',

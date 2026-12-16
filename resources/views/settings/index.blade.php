@@ -473,6 +473,36 @@
         </div>
     </div>
 
+    <!-- SECTION H: Intraday Signal Strategies Configuration -->
+    <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">
+            <span class="card-title">H. Intraday Signal Strategies (09:15 - 11:00 IST)</span>
+        </div>
+        <div class="grid-2">
+            <div class="form-group">
+                <label class="form-label" for="intraday_strategy1_combined_formula">Strategy 1 Combined 2.5% Movement Formula</label>
+                <select name="intraday_strategy1_combined_formula" id="intraday_strategy1_combined_formula" class="form-control">
+                    @php $s1Formula = $settings['intraday_strategy1_combined_formula']->value ?? 'PENDING_CONFIRMATION'; @endphp
+                    <option value="PENDING_CONFIRMATION" {{ $s1Formula === 'PENDING_CONFIRMATION' ? 'selected' : '' }}>Pending Client Confirmation (Strategy 1 Blocked)</option>
+                    <option value="NET_C1_OPEN_TO_C2_CLOSE" {{ $s1Formula === 'NET_C1_OPEN_TO_C2_CLOSE' ? 'selected' : '' }}>Net Move: |C2 Close - C1 Open| / C1 Open &le; 2.5%</option>
+                    <option value="SUM_OF_CANDLE_MOVES" {{ $s1Formula === 'SUM_OF_CANDLE_MOVES' ? 'selected' : '' }}>Sum of Individual Moves: |C1 Move%| + |C2 Move%| &le; 2.5%</option>
+                </select>
+                <span class="form-hint">Must be confirmed by client before Strategy 1 emits live signals.</span>
+            </div>
+
+            <div class="form-group">
+                <label class="form-label" for="intraday_market_direction_mode">Intraday Market Direction Mode</label>
+                <select name="intraday_market_direction_mode" id="intraday_market_direction_mode" class="form-control">
+                    @php $dirMode = $settings['intraday_market_direction_mode']->value ?? 'SYNC_SCHEDULED_SCANS_LOCK_0930'; @endphp
+                    <option value="SYNC_SCHEDULED_SCANS_LOCK_0930" {{ $dirMode === 'SYNC_SCHEDULED_SCANS_LOCK_0930' ? 'selected' : '' }}>Sync with Scheduled Scans (09:20, 09:25, Lock at 09:30)</option>
+                    <option value="FIXED_FIRST_SCAN_0920" {{ $dirMode === 'FIXED_FIRST_SCAN_0920' ? 'selected' : '' }}>Fixed at First Scan (09:20 AM)</option>
+                    <option value="REFRESH_EVERY_5_MIN" {{ $dirMode === 'REFRESH_EVERY_5_MIN' ? 'selected' : '' }}>Refresh During Session</option>
+                </select>
+                <span class="form-hint">Reuses MarketDirectionResolver (60:40 gate). No conflicting calculation.</span>
+            </div>
+        </div>
+    </div>
+
     <div style="margin-bottom:32px;">
         <button type="submit" class="btn btn-primary" style="padding:10px 24px; font-size:14px;">Save All Settings</button>
     </div>

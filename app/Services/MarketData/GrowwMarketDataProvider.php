@@ -608,6 +608,149 @@ class GrowwMarketDataProvider
     }
 
     /**
+     * Fetch historical OHLCV candles from Groww Trade API (/v1/historical/candles).
+     *
+     * @param string $growwSymbol Groww symbol (e.g., NSE-RELIANCE)
+     * @param string $startTime Format: yyyy-MM-dd HH:mm:ss (IST)
+     * @param string $endTime Format: yyyy-MM-dd HH:mm:ss (IST)
+     * @param string $candleInterval e.g., '5minute', '1day'
+     */
+    public function getHistoricalCandles(
+        string $growwSymbol,
+        string $startTime,
+        string $endTime,
+        string $candleInterval = '5minute',
+        string $segment = 'CASH',
+        string $exchange = 'NSE',
+        ?int $scanId = null
+    ): array {
+        $tokenCheck = $this->checkTokenStatus();
+        if (!$tokenCheck['valid']) {
+            return [
+                'success' => false,
+                'status' => $tokenCheck['status'],
+                'status_code' => 401,
+                'message' => $tokenCheck['message'],
+                'candles' => [],
+            ];
+        }
+
+        $this->rateLimiter->throttle();
+
+        $startMs = microtime(true);
+        $endpoint = '/v1/historical/candles';
+        $params = [
+            'exchange' => $exchange,
+            'segment' => $segment,
+            'groww_symbol' => $growwSymbol,
+            'start_time' => $startTime,
+            'end_time' => $endTime,
+            'candle_interval' => $candleInterval,
+        ];
+
+        $attempt = 0;
+        $response = null;
+        $lastException = null;
+
+        while ($attempt <= $this->retryCount) {
+            $attempt++;
+            try {
+                $response = $this->client()->get($endpoint, $params);
+                if ($response->successful()) {
+                    break;
+                }
+                if (in_array($response->status(), [400, 401, 403, 404])) {
+                    break;
+                }
+                if ($response->status() === 429 || $response->serverError()) {
+                    usleep(200000 * $attempt);
+                }
+            } catch (Throwable $e) {
+                $lastException = $e;
+                if ($attempt > $this->retryCount) {
+                    break;
+                }
+                usleep(200000 * $attempt);
+            }
+        }
+
+        $durationMs = (int) round((microtime(true) - $startMs) * 1000);
+        $statusCode = $response ? $response->status() : 0;
+        $isSuccess = $response ? $response->successful() : false;
+        $errorMessage = null;
+
+        if (!$isSuccess) {
+            $errorMessage = $response
+                ? "HTTP {$response->status()}: " . substr($response->body(), 0, 200)
+                : ($lastException ? $lastException->getMessage() : 'Unknown error');
+            $this->logError($errorMessage);
+        }
+
+        $this->scannerLogger->logApiCall(
+            $endpoint,
+            'GET',
+            $params,
+            null,
+            $statusCode,
+            $response ? $response->body() : null,
+            $durationMs,
+            $growwSymbol,
+            null,
+            'INTRADAY_HISTORICAL_CANDLES',
+            $errorMessage
+        );
+
+        $this->logMarketData([
+            'stock_scan_id' => $scanId,
+            'endpoint' => $endpoint,
+            'request_method' => 'GET',
+            'status_code' => $statusCode,
+            'duration_ms' => $durationMs,
+            'symbols_requested' => 1,
+            'is_success' => $isSuccess,
+            'error_message' => $errorMessage,
+            'metadata' => [
+                'groww_symbol' => $growwSymbol,
+                'segment' => $segment,
+                'exchange' => $exchange,
+                'candle_interval' => $candleInterval,
+            ],
+        ]);
+
+        if (!$isSuccess) {
+            $status = match (true) {
+                in_array($statusCode, [401, 403]) => 'AUTH_REQUIRED',
+                $statusCode === 429 => 'RATE_LIMITED',
+                default => 'ERROR',
+            };
+
+            if ($status === 'AUTH_REQUIRED') {
+                ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
+            }
+
+            return [
+                'success' => false,
+                'status' => $status,
+                'status_code' => $statusCode,
+                'message' => $errorMessage,
+                'candles' => [],
+            ];
+        }
+
+        $json = $response->json();
+        $payload = (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
+        $rawCandles = (isset($payload['candles']) && is_array($payload['candles'])) ? $payload['candles'] : [];
+
+        return [
+            'success' => true,
+            'status' => 'OK',
+            'status_code' => $statusCode,
+            'candles' => $rawCandles,
+            'raw' => $json,
+        ];
+    }
+
+    /**
      * Fetch OHLC for an instrument.
      */
     public function getOhlc(string $symbol, string $segment = 'CASH', string $exchange = 'NSE', ?int $scanId = null): ?array
