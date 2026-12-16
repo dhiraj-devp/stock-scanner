@@ -3,9 +3,12 @@
 namespace App\Jobs\Intraday;
 
 use App\Models\IntradayAutomationLog;
+use App\Models\IntradayTradingSession;
+use App\Services\Intraday\IncompleteInitializationException;
 use App\Services\Intraday\IntradaySessionManager;
 use App\Services\Intraday\IntradaySignalProcessor;
 use Carbon\Carbon;
+use DateTime;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -18,7 +21,7 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $tries = 3;
+    public int $maxExceptions = 3;
     public int $timeout = 240;
 
     public string $tradingDate;
@@ -32,10 +35,15 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
         $this->onQueue('intraday');
     }
 
+    public function retryUntil(): DateTime
+    {
+        return now()->addMinutes(15);
+    }
+
     public function middleware(): array
     {
         return [
-            (new WithoutOverlapping('intraday_cycle_' . $this->tradingDate))->releaseAfter(10)->expireAfter(240),
+            (new WithoutOverlapping('intraday_cycle_' . $this->tradingDate))->shared()->releaseAfter(10)->expireAfter(270),
         ];
     }
 
@@ -49,10 +57,14 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
         $asOf = Carbon::parse($this->asOfTimeIst, 'Asia/Kolkata');
         $slot = $asOf->format('H:i');
 
-        $session = $sessionManager->initializeSession($this->tradingDate);
+        // Wait cleanly without consuming maxExceptions if initialization is actively running
+        if ($this->job !== null && IntradaySessionManager::isInitializationLockHeld($this->tradingDate)) {
+            $this->release(15);
+            return;
+        }
 
         $log = IntradayAutomationLog::create([
-            'intraday_session_id' => $session->id,
+            'intraday_session_id' => IntradayTradingSession::where('trading_date', $this->tradingDate)->value('id'),
             'trading_date' => $this->tradingDate,
             'job_type' => 'INTRADAY_CANDLE_AND_STRATEGY_CYCLE',
             'scheduled_slot' => $slot,
@@ -63,6 +75,9 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
         ]);
 
         try {
+            $session = $sessionManager->requireInitializedSession($this->tradingDate, true);
+            $log->update(['intraday_session_id' => $session->id]);
+
             $result = $processor->processCycle($session, $asOf);
             $log->update([
                 'status' => $result['status'] === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',
@@ -75,6 +90,23 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
                     'matching' => $result['matching']['status'] ?? null,
                 ],
             ]);
+        } catch (IncompleteInitializationException $e) {
+            if ($this->job !== null && IntradaySessionManager::isInitializationLockHeld($this->tradingDate)) {
+                $log->update([
+                    'status' => 'RETRYING',
+                    'completed_at' => Carbon::now('Asia/Kolkata'),
+                    'error_message' => 'Waiting for active session initialization to finish.',
+                ]);
+                $this->release(15);
+                return;
+            }
+
+            $log->update([
+                'status' => 'FAILED',
+                'completed_at' => Carbon::now('Asia/Kolkata'),
+                'error_message' => $e->getMessage(),
+            ]);
+            throw $e;
         } catch (Throwable $e) {
             $log->update([
                 'status' => 'FAILED',

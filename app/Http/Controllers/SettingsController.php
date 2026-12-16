@@ -49,7 +49,7 @@ class SettingsController extends Controller
             'ist_time' => Carbon::now('Asia/Kolkata')->format('d M Y, h:i:s A'),
             'instruments_count' => \App\Models\MarketInstrument::count(),
             'last_sync' => ScanSetting::get('groww_last_master_sync', 'Never'),
-            'lock_status' => \App\Models\ScanLock::where('expires_at', '>', Carbon::now('Asia/Kolkata'))->exists() ? 'LOCKED' : 'UNLOCKED',
+            'lock_status' => \App\Models\ScanLock::isActive() ? 'LOCKED' : 'UNLOCKED',
         ];
 
         return view('settings.index', [

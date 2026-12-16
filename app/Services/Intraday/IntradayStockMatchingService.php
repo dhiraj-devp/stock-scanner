@@ -17,8 +17,11 @@ class IntradayStockMatchingService
      *
      * @return array{status: string, matched_signals: int, total_signals: int, message: string}
      */
-    public function matchSession(IntradayTradingSession $session): array
+    public function matchSession(IntradayTradingSession $session, ?callable $heartbeat = null): array
     {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
 
         $snapshot = IntradaySelectionSnapshot::with('items')
@@ -82,6 +85,10 @@ class IntradayStockMatchingService
         });
 
         $session->update(['matching_status' => 'COMPLETED']);
+
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
 
         return [
             'status' => 'COMPLETED',

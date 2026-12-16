@@ -15,8 +15,8 @@ return new class extends Migration
             $table->foreignId('stock_id')->nullable()->constrained('stocks')->nullOnDelete();
             $table->string('symbol', 30)->index();
             $table->string('stock_name', 150)->nullable();
-            $table->timestamp('candle_start_at')->index();
-            $table->timestamp('candle_end_at')->index();
+            $table->dateTime('candle_start_at')->index();
+            $table->dateTime('candle_end_at')->index();
             $table->unsignedSmallInteger('interval_minutes')->default(5);
             $table->decimal('open', 14, 4);
             $table->decimal('high', 14, 4);

@@ -2,9 +2,12 @@
 
 namespace App\Jobs\Intraday;
 
+use App\Jobs\Intraday\Middleware\RenewableWithoutOverlapping;
 use App\Models\IntradayAutomationLog;
 use App\Services\Intraday\IntradaySessionManager;
+use App\Services\Intraday\RenewableLock;
 use Carbon\Carbon;
+use DateTime;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -18,11 +21,12 @@ class InitializeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $tries = 3;
+    public int $maxExceptions = 3;
     public int $timeout = 180;
     public int $uniqueFor = 300;
 
     public string $tradingDate;
+    protected ?RenewableLock $overlapLease = null;
 
     public function __construct(?string $tradingDate = null)
     {
@@ -35,10 +39,20 @@ class InitializeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
         return 'intraday_init_' . $this->tradingDate;
     }
 
+    public function retryUntil(): DateTime
+    {
+        return now()->addMinutes(10);
+    }
+
+    public function setOverlapLease(?RenewableLock $lease): void
+    {
+        $this->overlapLease = $lease;
+    }
+
     public function middleware(): array
     {
         return [
-            (new WithoutOverlapping('intraday_init_' . $this->tradingDate))->expireAfter(180),
+            (new RenewableWithoutOverlapping('intraday_init_' . $this->tradingDate))->shared()->releaseAfter(10)->expireAfter(210),
         ];
     }
 
@@ -61,7 +75,11 @@ class InitializeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
         ]);
 
         try {
-            $session = $sessionManager->initializeSession($this->tradingDate);
+            $heartbeat = ($this->overlapLease !== null && $this->overlapLease->canRenew())
+                ? fn () => $this->overlapLease->renewOrFail()
+                : null;
+
+            $session = $sessionManager->initializeSession($this->tradingDate, null, $heartbeat);
             $log->update([
                 'intraday_session_id' => $session->id,
                 'status' => $session->session_status === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',

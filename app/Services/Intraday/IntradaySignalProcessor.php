@@ -43,8 +43,12 @@ class IntradaySignalProcessor
         IntradayTradingSession $session,
         ?Carbon $asOfIst = null,
         ?array $injectedCandles = null,
-        ?array $injectedDailyCandles = null
+        ?array $injectedDailyCandles = null,
+        ?callable $heartbeat = null
     ): array {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $nowIst = ($asOfIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
 
@@ -62,13 +66,11 @@ class IntradaySignalProcessor
             ];
         }
 
-        // Ensure previous trading day High/Low levels exist
-        if (!IntradayPreviousDayLevel::where('trading_date', $tradingDate)->exists()) {
-            $this->levelService->syncForSession($session, $injectedDailyCandles);
-        }
+        // Enforce prerequisite: previous trading-day levels must already be initialized under initialization lock
+        $this->sessionManager->assertPreviousDayLevelsReady($session);
 
         // Collect completed 5-minute OHLCV candles
-        $candleResult = $this->candleService->collectCompletedCandles($session, $nowIst, $injectedCandles);
+        $candleResult = $this->candleService->collectCompletedCandles($session, $nowIst, $injectedCandles, $heartbeat);
 
         $s1Result = null;
         $s2Result = null;
@@ -79,21 +81,25 @@ class IntradaySignalProcessor
 
         // Strategy 1 evaluates once after 09:20-09:25 closes
         if ($nowIst->gte($time0925)) {
-            $s1Result = $this->strategy1->evaluateSession($session, $nowIst);
+            $s1Result = $this->strategy1->evaluateSession($session, $nowIst, $heartbeat);
         }
 
         // Strategy 2 evaluates every completed 5-min candle from 09:20-09:25 until 11:00
         if ($nowIst->gte($time0925)) {
-            $s2Result = $this->strategy2->evaluateSession($session, $nowIst);
+            $s2Result = $this->strategy2->evaluateSession($session, $nowIst, $heartbeat);
         }
 
         // Strategy 3 starts monitoring at 09:30 (first candle 09:30-09:35 completes at 09:35)
         if ($nowIst->gte($time0935)) {
-            $s3Result = $this->strategy3->evaluateSession($session, $nowIst);
+            $s3Result = $this->strategy3->evaluateSession($session, $nowIst, $heartbeat);
         }
 
         // Match qualifying signals against immutable 09:30 final snapshot (when created)
-        $matchResult = $this->matchingService->matchSession($session);
+        $matchResult = $this->matchingService->matchSession($session, $heartbeat);
+
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
 
         $session->update([
             'last_processed_candle_at' => $candleResult['latest_candle_end'] ?? $session->last_processed_candle_at,

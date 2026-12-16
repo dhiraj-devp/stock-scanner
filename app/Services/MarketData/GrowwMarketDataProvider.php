@@ -5,6 +5,7 @@ namespace App\Services\MarketData;
 use App\Models\MarketDataLog;
 use App\Models\MarketInstrument;
 use App\Models\ScanSetting;
+use App\Services\Intraday\RecoveryLockException;
 use App\Services\StockScanner\ScannerLogger;
 use Carbon\Carbon;
 use Illuminate\Http\Client\PendingRequest;
@@ -15,6 +16,15 @@ use Throwable;
 
 class GrowwMarketDataProvider
 {
+    public const MIN_TIMEOUT_SECONDS = 1;
+    public const MAX_TIMEOUT_SECONDS = 15;
+    public const DEFAULT_TIMEOUT_SECONDS = 10;
+    public const MIN_RETRY_COUNT = 0;
+    public const MAX_RETRY_COUNT = 3;
+    public const DEFAULT_RETRY_COUNT = 2;
+    public const SHORTEST_LEASE_SECONDS = 210;
+    public const MAX_RATE_LIMIT_WAIT_SECONDS = 61;
+
     protected string $baseUrl = 'https://api.groww.in';
     protected ?string $accessToken = null;
     protected GrowwRateLimiter $rateLimiter;
@@ -27,13 +37,112 @@ class GrowwMarketDataProvider
         $this->accessToken = $accessToken 
             ?? ScanSetting::getEncrypted('groww_access_token') 
             ?? config('services.groww.access_token');
-        $this->rateLimiter = $rateLimiter ?? new GrowwRateLimiter(
-            (int) ScanSetting::get('groww_api_rate_limit_per_sec', 10),
-            (int) ScanSetting::get('groww_api_rate_limit_per_min', 300)
-        );
         $this->scannerLogger = $scannerLogger ?? app(ScannerLogger::class);
-        $this->timeout = (int) ScanSetting::get('api_request_timeout_seconds', 10);
-        $this->retryCount = (int) ScanSetting::get('api_retry_count', 2);
+
+        $perSec = $this->validateBoundedInt(
+            'groww_api_rate_limit_per_sec',
+            ScanSetting::get('groww_api_rate_limit_per_sec', 10),
+            1,
+            10,
+            10
+        );
+        $perMin = $this->validateBoundedInt(
+            'groww_api_rate_limit_per_min',
+            ScanSetting::get('groww_api_rate_limit_per_min', 300),
+            1,
+            300,
+            300
+        );
+
+        $this->rateLimiter = $rateLimiter ?? new GrowwRateLimiter($perSec, $perMin);
+
+        $this->timeout = $this->validateBoundedInt(
+            'api_request_timeout_seconds',
+            ScanSetting::get('api_request_timeout_seconds', self::DEFAULT_TIMEOUT_SECONDS),
+            self::MIN_TIMEOUT_SECONDS,
+            self::MAX_TIMEOUT_SECONDS,
+            self::DEFAULT_TIMEOUT_SECONDS
+        );
+        $this->retryCount = $this->validateBoundedInt(
+            'api_retry_count',
+            ScanSetting::get('api_retry_count', self::DEFAULT_RETRY_COUNT),
+            self::MIN_RETRY_COUNT,
+            self::MAX_RETRY_COUNT,
+            self::DEFAULT_RETRY_COUNT
+        );
+
+        while (self::calculateWorstCaseBlockingSeconds($this->timeout, $this->retryCount) > self::SHORTEST_LEASE_SECONDS) {
+            if ($this->retryCount > 0) {
+                $this->retryCount--;
+            } elseif ($this->timeout > self::MIN_TIMEOUT_SECONDS) {
+                $this->timeout--;
+            } else {
+                break;
+            }
+            $this->warnUnsafeConfig(
+                "Combined Groww timeout ({$this->timeout}s) and retry ({$this->retryCount}) clamped to keep worst-case blocking within " . self::SHORTEST_LEASE_SECONDS . 's lease.'
+            );
+        }
+    }
+
+    public function getTimeout(): int
+    {
+        return $this->timeout;
+    }
+
+    public function getRetryCount(): int
+    {
+        return $this->retryCount;
+    }
+
+    /**
+     * Worst-case single-call blocking time: token refresh (up to 3 POSTs) + rate-limiter sleep
+     * + HTTP attempts (retryCount + 1) + inter-attempt backoff sleeps.
+     */
+    public static function calculateWorstCaseBlockingSeconds(
+        int $timeoutSeconds,
+        int $retryCount,
+        int $rateLimitWaitSeconds = self::MAX_RATE_LIMIT_WAIT_SECONDS
+    ): float {
+        $tokenRefreshSeconds = 3 * $timeoutSeconds;
+        $httpAttemptsSeconds = ($retryCount + 1) * $timeoutSeconds;
+        $backoffSeconds = 0.0;
+        for ($i = 1; $i <= $retryCount; $i++) {
+            $backoffSeconds += 0.2 * $i;
+        }
+
+        return $tokenRefreshSeconds + $rateLimitWaitSeconds + $httpAttemptsSeconds + $backoffSeconds;
+    }
+
+    protected function validateBoundedInt(string $key, mixed $rawValue, int $min, int $max, int $default): int
+    {
+        if (!is_numeric($rawValue) || (is_string($rawValue) && trim($rawValue) === '')) {
+            $this->warnUnsafeConfig("Invalid non-numeric setting [{$key}] replaced with safe default {$default}.");
+            return $default;
+        }
+
+        $intVal = (int) $rawValue;
+        if ((float) $rawValue < $min) {
+            $this->warnUnsafeConfig("Unsafe setting [{$key}={$rawValue}] below minimum {$min}; clamped to {$min}.");
+            return $min;
+        }
+
+        if ($intVal > $max) {
+            $this->warnUnsafeConfig("Unsafe setting [{$key}={$intVal}] exceeds maximum {$max}; clamped to {$max}.");
+            return $max;
+        }
+
+        return $intVal;
+    }
+
+    protected function warnUnsafeConfig(string $message): void
+    {
+        Log::warning("[GrowwProvider] {$message}");
+        try {
+            $this->scannerLogger->warning('CONFIG', $message, ['stage' => 'CONFIG_VALIDATION']);
+        } catch (Throwable) {
+            // Do not fail construction if logger table is unavailable
+        }
     }
 
     /**
@@ -83,8 +192,11 @@ class GrowwMarketDataProvider
      * Programmatically generate and encrypt a daily Groww Bearer access token
      * using the official Groww API Key and API Secret / TOTP token.
      */
-    public function generateAccessTokenFromCredentials(?string $apiKey = null, ?string $apiSecret = null): array
-    {
+    public function generateAccessTokenFromCredentials(
+        ?string $apiKey = null,
+        ?string $apiSecret = null,
+        ?callable $heartbeat = null
+    ): array {
         $key = $apiKey ?? $this->getApiKey();
         $secret = $apiSecret ?? $this->getApiSecret();
 
@@ -126,6 +238,9 @@ class GrowwMarketDataProvider
                     'checksum' => $checksum,
                     'timestamp' => $timestamp,
                 ]);
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
 
             // Attempt 2: Official Groww TOTP Flow (with Authorization: Bearer <API_KEY>)
             if (!$response->successful() && !empty($totp)) {
@@ -141,6 +256,9 @@ class GrowwMarketDataProvider
                         'key_type' => 'totp',
                         'totp' => (string) $totp,
                     ]);
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 if ($totpResponse->successful()) {
                     $response = $totpResponse;
                 }
@@ -157,6 +275,9 @@ class GrowwMarketDataProvider
                         'X-API-VERSION' => '1.0',
                     ])
                     ->post($endpoint, $payload);
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 if ($altResponse->successful()) {
                     $response = $altResponse;
                 }
@@ -198,7 +319,12 @@ class GrowwMarketDataProvider
                 'status' => 'AUTH_REQUIRED',
                 'message' => $errorMsg,
             ];
+        } catch (RecoveryLockException $e) {
+            throw $e;
         } catch (Throwable $e) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
             $msg = (string) $e->getMessage();
             $this->logError("Exception during Groww token generation: {$msg}");
             ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
@@ -246,14 +372,14 @@ class GrowwMarketDataProvider
      * Check whether Groww access token is present and not expired past 6:00 AM IST.
      * If missing or expired, attempts automatic generation if API Key & Secret are configured.
      */
-    public function checkTokenStatus(): array
+    public function checkTokenStatus(?callable $heartbeat = null): array
     {
         if (empty($this->accessToken)) {
             $apiKey = $this->getApiKey();
             $apiSecret = $this->getApiSecret();
 
             if (!empty($apiKey) && !empty($apiSecret)) {
-                $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret);
+                $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret, $heartbeat);
                 if ($exchange['success']) {
                     return [
                         'status' => 'VALID',
@@ -292,7 +418,7 @@ class GrowwMarketDataProvider
                 $apiSecret = $this->getApiSecret();
 
                 if (!empty($apiKey) && !empty($apiSecret)) {
-                    $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret);
+                    $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret, $heartbeat);
                     if ($exchange['success']) {
                         return [
                             'status' => 'VALID',
@@ -335,9 +461,14 @@ class GrowwMarketDataProvider
     /**
      * Fetch single instrument live quote.
      */
-    public function getQuote(string $symbol, string $segment = 'CASH', string $exchange = 'NSE', ?int $scanId = null): array
-    {
-        $tokenCheck = $this->checkTokenStatus();
+    public function getQuote(
+        string $symbol,
+        string $segment = 'CASH',
+        string $exchange = 'NSE',
+        ?int $scanId = null,
+        ?callable $heartbeat = null
+    ): array {
+        $tokenCheck = $this->checkTokenStatus($heartbeat);
         if (!$tokenCheck['valid']) {
             return [
                 'success' => false,
@@ -347,7 +478,7 @@ class GrowwMarketDataProvider
             ];
         }
 
-        $this->rateLimiter->throttle();
+        $this->rateLimiter->throttle($heartbeat);
 
         $startTime = microtime(true);
         $endpoint = '/v1/live-data/quote';
@@ -363,8 +494,19 @@ class GrowwMarketDataProvider
 
         while ($attempt <= $this->retryCount) {
             $attempt++;
+            $response = null;
+            $lastException = null;
             try {
                 $response = $this->client()->get($endpoint, $params);
+            } catch (Throwable $e) {
+                $lastException = $e;
+            }
+
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
+            if ($response) {
                 if ($response->successful()) {
                     break;
                 }
@@ -372,12 +514,16 @@ class GrowwMarketDataProvider
                 if (in_array($response->status(), [401, 403, 404])) {
                     break;
                 }
-                // Rate limited (429) or 5xx: brief pause then retry
+                // Rate limited (429) or 5xx: brief pause then retry (skip sleep on final attempt)
                 if ($response->status() === 429 || $response->serverError()) {
+                    if ($attempt > $this->retryCount) {
+                        break;
+                    }
                     usleep(200000 * $attempt);
+                } else {
+                    break;
                 }
-            } catch (Throwable $e) {
-                $lastException = $e;
+            } else {
                 if ($attempt > $this->retryCount) {
                     break;
                 }
@@ -465,13 +611,23 @@ class GrowwMarketDataProvider
     /**
      * Batch fetch quotes for multiple symbols with deduplication and rate limits.
      */
-    public function getQuotes(array $symbols, string $segment = 'CASH', string $exchange = 'NSE', ?int $scanId = null): array
-    {
+    public function getQuotes(
+        array $symbols,
+        string $segment = 'CASH',
+        string $exchange = 'NSE',
+        ?int $scanId = null,
+        ?callable $heartbeat = null
+    ): array {
         $uniqueSymbols = array_values(array_unique(array_filter($symbols)));
         $results = [];
 
         foreach ($uniqueSymbols as $symbol) {
-            $quoteResult = $this->getQuote($symbol, $segment, $exchange, $scanId);
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+            $quoteResult = $heartbeat !== null
+                ? $this->getQuote($symbol, $segment, $exchange, $scanId, $heartbeat)
+                : $this->getQuote($symbol, $segment, $exchange, $scanId);
             $results[$symbol] = $quoteResult;
         }
 
@@ -521,9 +677,14 @@ class GrowwMarketDataProvider
     /**
      * Fetch Bulk LTP for up to 50 instruments per request.
      */
-    public function getBulkLtp(array $symbols, string $segment = 'CASH', string $exchange = 'NSE', ?int $scanId = null): array
-    {
-        $tokenCheck = $this->checkTokenStatus();
+    public function getBulkLtp(
+        array $symbols,
+        string $segment = 'CASH',
+        string $exchange = 'NSE',
+        ?int $scanId = null,
+        ?callable $heartbeat = null
+    ): array {
+        $tokenCheck = $this->checkTokenStatus($heartbeat);
         if (!$tokenCheck['valid']) {
             return [
                 'success' => false,
@@ -538,7 +699,7 @@ class GrowwMarketDataProvider
         $allResults = [];
 
         foreach ($chunks as $chunkIndex => $chunk) {
-            $this->rateLimiter->throttle();
+            $this->rateLimiter->throttle($heartbeat);
             $startTime = microtime(true);
             $endpoint = '/v1/live-data/ltp';
             $formattedSymbols = array_map(function ($s) use ($exchange) {
@@ -551,6 +712,9 @@ class GrowwMarketDataProvider
 
             try {
                 $response = $this->client()->get($endpoint, $params);
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 $durationMs = (int) round((microtime(true) - $startTime) * 1000);
                 $isSuccess = $response->successful();
                 $statusCode = $response->status();
@@ -595,7 +759,12 @@ class GrowwMarketDataProvider
                         }
                     }
                 }
+            } catch (RecoveryLockException $e) {
+                throw $e;
             } catch (Throwable $e) {
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 $this->logError($e->getMessage());
             }
         }
@@ -622,9 +791,10 @@ class GrowwMarketDataProvider
         string $candleInterval = '5minute',
         string $segment = 'CASH',
         string $exchange = 'NSE',
-        ?int $scanId = null
+        ?int $scanId = null,
+        ?callable $heartbeat = null
     ): array {
-        $tokenCheck = $this->checkTokenStatus();
+        $tokenCheck = $this->checkTokenStatus($heartbeat);
         if (!$tokenCheck['valid']) {
             return [
                 'success' => false,
@@ -635,7 +805,7 @@ class GrowwMarketDataProvider
             ];
         }
 
-        $this->rateLimiter->throttle();
+        $this->rateLimiter->throttle($heartbeat);
 
         $startMs = microtime(true);
         $endpoint = '/v1/historical/candles';
@@ -654,8 +824,19 @@ class GrowwMarketDataProvider
 
         while ($attempt <= $this->retryCount) {
             $attempt++;
+            $response = null;
+            $lastException = null;
             try {
                 $response = $this->client()->get($endpoint, $params);
+            } catch (Throwable $e) {
+                $lastException = $e;
+            }
+
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
+            if ($response) {
                 if ($response->successful()) {
                     break;
                 }
@@ -663,10 +844,14 @@ class GrowwMarketDataProvider
                     break;
                 }
                 if ($response->status() === 429 || $response->serverError()) {
+                    if ($attempt > $this->retryCount) {
+                        break;
+                    }
                     usleep(200000 * $attempt);
+                } else {
+                    break;
                 }
-            } catch (Throwable $e) {
-                $lastException = $e;
+            } else {
                 if ($attempt > $this->retryCount) {
                     break;
                 }
@@ -753,14 +938,19 @@ class GrowwMarketDataProvider
     /**
      * Fetch OHLC for an instrument.
      */
-    public function getOhlc(string $symbol, string $segment = 'CASH', string $exchange = 'NSE', ?int $scanId = null): ?array
-    {
-        $tokenCheck = $this->checkTokenStatus();
+    public function getOhlc(
+        string $symbol,
+        string $segment = 'CASH',
+        string $exchange = 'NSE',
+        ?int $scanId = null,
+        ?callable $heartbeat = null
+    ): ?array {
+        $tokenCheck = $this->checkTokenStatus($heartbeat);
         if (!$tokenCheck['valid']) {
             return null;
         }
 
-        $this->rateLimiter->throttle();
+        $this->rateLimiter->throttle($heartbeat);
         $startTime = microtime(true);
         $endpoint = '/v1/live-data/ohlc';
         $formattedSymbol = str_starts_with($symbol, $exchange . '_') ? $symbol : ($exchange . '_' . $symbol);
@@ -773,6 +963,9 @@ class GrowwMarketDataProvider
 
         try {
             $response = $this->client()->get($endpoint, $params);
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
             $durationMs = (int) round((microtime(true) - $startTime) * 1000);
             $isSuccess = $response->successful();
             $statusCode = $response->status();
@@ -807,7 +1000,12 @@ class GrowwMarketDataProvider
                 return (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
             }
             return null;
+        } catch (RecoveryLockException $e) {
+            throw $e;
         } catch (Throwable $e) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
             $this->logError($e->getMessage());
             return null;
         }

@@ -45,18 +45,33 @@ class IntradayMarketDataProvider
      *
      * @return array{success: bool, status: string, message: string, candles: array<int, array>}
      */
-    public function fetch5MinuteCandles(string $tradingSymbol, Carbon $startIst, Carbon $endIst): array
-    {
+    public function fetch5MinuteCandles(
+        string $tradingSymbol,
+        Carbon $startIst,
+        Carbon $endIst,
+        ?callable $heartbeat = null
+    ): array {
         $growwSymbol = $this->resolveGrowwSymbol($tradingSymbol, 'CASH', 'NSE');
 
-        $response = $this->growwProvider->getHistoricalCandles(
-            $growwSymbol,
-            $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
-            $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
-            '5minute',
-            'CASH',
-            'NSE'
-        );
+        $response = $heartbeat !== null
+            ? $this->growwProvider->getHistoricalCandles(
+                $growwSymbol,
+                $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                '5minute',
+                'CASH',
+                'NSE',
+                null,
+                $heartbeat
+            )
+            : $this->growwProvider->getHistoricalCandles(
+                $growwSymbol,
+                $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                '5minute',
+                'CASH',
+                'NSE'
+            );
 
         if (!$response['success']) {
             return [
@@ -88,18 +103,33 @@ class IntradayMarketDataProvider
      *
      * @return array{success: bool, status: string, message: string, candles: array<int, array>}
      */
-    public function fetchDailyCandles(string $tradingSymbol, Carbon $startIst, Carbon $endIst): array
-    {
+    public function fetchDailyCandles(
+        string $tradingSymbol,
+        Carbon $startIst,
+        Carbon $endIst,
+        ?callable $heartbeat = null
+    ): array {
         $growwSymbol = $this->resolveGrowwSymbol($tradingSymbol, 'CASH', 'NSE');
 
-        $response = $this->growwProvider->getHistoricalCandles(
-            $growwSymbol,
-            $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
-            $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
-            '1day',
-            'CASH',
-            'NSE'
-        );
+        $response = $heartbeat !== null
+            ? $this->growwProvider->getHistoricalCandles(
+                $growwSymbol,
+                $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                '1day',
+                'CASH',
+                'NSE',
+                null,
+                $heartbeat
+            )
+            : $this->growwProvider->getHistoricalCandles(
+                $growwSymbol,
+                $startIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                $endIst->copy()->timezone('Asia/Kolkata')->format('Y-m-d H:i:s'),
+                '1day',
+                'CASH',
+                'NSE'
+            );
 
         if (!$response['success']) {
             return [

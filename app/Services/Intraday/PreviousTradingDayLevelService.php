@@ -31,8 +31,14 @@ class PreviousTradingDayLevelService
      * @param array<string, array>|null $injectedDailyCandles Optional keyed daily candles for testing
      * @return array{total: int, stored: int, missing: array<int, string>, errors: array<string, string>}
      */
-    public function syncForSession(IntradayTradingSession $session, ?array $injectedDailyCandles = null): array
-    {
+    public function syncForSession(
+        IntradayTradingSession $session,
+        ?array $injectedDailyCandles = null,
+        ?callable $heartbeat = null
+    ): array {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
         $constituents = $this->universeManager->getFnoConstituents();
 
@@ -49,6 +55,10 @@ class PreviousTradingDayLevelService
         $errors = [];
 
         foreach ($constituents as $constituent) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
             $symbol = strtoupper(trim((string) $constituent->symbol));
             if ($symbol === '' || isset($existingSymbols[$symbol])) {
                 continue;
@@ -64,7 +74,12 @@ class PreviousTradingDayLevelService
                     }
                 }
             } else {
-                $res = $this->provider->fetchDailyCandles($symbol, $lookbackStart, $lookbackEnd);
+                $res = $heartbeat !== null
+                    ? $this->provider->fetchDailyCandles($symbol, $lookbackStart, $lookbackEnd, $heartbeat)
+                    : $this->provider->fetchDailyCandles($symbol, $lookbackStart, $lookbackEnd);
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 if (!$res['success']) {
                     $errors[$symbol] = $res['message'];
                     $missing[] = $symbol;

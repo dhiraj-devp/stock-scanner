@@ -93,10 +93,7 @@ class IntradayMatchingAndSchedulingTest extends TestCase
         Carbon::setTestNow(Carbon::parse("{$this->tradingDate} 09:20:00", 'Asia/Kolkata'));
         [$mockQuotes, $sectorQuotes, $mockContractOi] = $this->buildBullishMockInputs();
 
-        $manager = app(IntradaySessionManager::class);
-        $orchestrator = new StockScanOrchestrator();
-
-        // Mock Groww 1day historical request so session init doesn't hit network
+        // Mock Groww 1day historical request BEFORE resolving services (GrowwMarketDataProvider reads token in constructor)
         ScanSetting::setEncrypted('groww_access_token', 'test_token');
         ScanSetting::set('groww_last_token_update', Carbon::now('Asia/Kolkata')->toDateTimeString());
         Http::fake([
@@ -105,6 +102,12 @@ class IntradayMatchingAndSchedulingTest extends TestCase
                 'payload' => ['candles' => [['2026-12-15T00:00:00', 980, 1000, 975, 995, 100000]]],
             ], 200),
         ]);
+
+        $manager = app(IntradaySessionManager::class);
+        $orchestrator = new StockScanOrchestrator();
+
+        // Initialize session & previous-day levels explicitly under initialization ownership
+        $manager->initializeSession($this->tradingDate);
 
         // Run 1: 09:20
         $r1 = $manager->runScheduledStockSelection('09:20', $this->tradingDate, $orchestrator, $mockQuotes, $sectorQuotes, $mockContractOi);
@@ -355,16 +358,18 @@ class IntradayMatchingAndSchedulingTest extends TestCase
             'market_direction' => 'BULLISH',
         ]);
 
-        $stock = Stock::where('symbol', 'RELIANCE')->first();
-        IntradayPreviousDayLevel::create([
-            'intraday_session_id' => $session->id,
-            'trading_date' => $this->tradingDate,
-            'stock_id' => $stock->id,
-            'symbol' => 'RELIANCE',
-            'previous_trading_date' => '2026-12-15',
-            'previous_high' => 1000.0,
-            'previous_low' => 980.0,
-        ]);
+        foreach (['DLF', 'ITC', 'SBIN', 'HDFCBANK', 'RELIANCE', 'TCS', 'INFY'] as $sym) {
+            $st = Stock::where('symbol', $sym)->first();
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $this->tradingDate,
+                'stock_id' => $st?->id,
+                'symbol' => $sym,
+                'previous_trading_date' => '2026-12-15',
+                'previous_high' => 1000.0,
+                'previous_low' => 980.0,
+            ]);
+        }
 
         // Candle at 11:00-11:05 MUST NOT be processed by finalizer
         $injectedCandles = [
@@ -392,6 +397,10 @@ class IntradayMatchingAndSchedulingTest extends TestCase
         ScanSetting::setEncrypted('groww_access_token', 'test_token');
         ScanSetting::set('groww_last_token_update', Carbon::parse("{$this->tradingDate} 07:00:00", 'Asia/Kolkata')->toDateTimeString());
         Http::fake([
+            'api.groww.in/v1/historical/candles*candle_interval=1day*' => Http::response([
+                'status' => 'SUCCESS',
+                'payload' => ['candles' => [['2026-12-15T00:00:00', 980, 1000, 975, 995, 100000]]],
+            ], 200),
             'api.groww.in/v1/historical/candles*' => Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => []]], 200),
         ]);
 
@@ -417,5 +426,63 @@ class IntradayMatchingAndSchedulingTest extends TestCase
         $this->assertEquals('COMPLETED', IntradayTradingSession::where('trading_date', $this->tradingDate)->first()->session_status);
 
         Carbon::setTestNow();
+    }
+
+    public function test_app_timezone_config_respects_app_timezone_env_variable(): void
+    {
+        $configPath = base_path('config/app.php');
+        $previousEnv = getenv('APP_TIMEZONE');
+        $previousPhpTz = date_default_timezone_get();
+
+        try {
+            putenv('APP_TIMEZONE=Asia/Kolkata');
+            $_ENV['APP_TIMEZONE'] = 'Asia/Kolkata';
+            $_SERVER['APP_TIMEZONE'] = 'Asia/Kolkata';
+
+            $loadedConfig = require $configPath;
+            $this->assertSame('Asia/Kolkata', $loadedConfig['timezone']);
+
+            // Verify intraday candle persistence & retrieval remain consistent under Asia/Kolkata
+            config(['app.timezone' => 'Asia/Kolkata']);
+            date_default_timezone_set('Asia/Kolkata');
+
+            $session = IntradayTradingSession::create([
+                'trading_date' => $this->tradingDate,
+                'session_status' => 'RUNNING',
+                'market_direction' => 'BULLISH',
+            ]);
+            $stock = Stock::where('symbol', 'RELIANCE')->first();
+            $startIst = Carbon::parse("{$this->tradingDate} 09:35:00", 'Asia/Kolkata');
+            $candle = IntradayCandle::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $this->tradingDate,
+                'stock_id' => $stock->id,
+                'symbol' => 'RELIANCE',
+                'stock_name' => 'Reliance Industries Limited',
+                'candle_start_at' => $startIst,
+                'candle_end_at' => $startIst->copy()->addMinutes(5),
+                'interval_minutes' => 5,
+                'open' => 1000,
+                'high' => 1010,
+                'low' => 999,
+                'close' => 1005,
+                'volume' => 2500,
+                'is_complete' => true,
+            ]);
+
+            $reloaded = $candle->fresh();
+            $this->assertSame('09:35', $reloaded->candle_start_at->copy()->timezone('Asia/Kolkata')->format('H:i'));
+            $this->assertSame('09:40', $reloaded->candle_end_at->copy()->timezone('Asia/Kolkata')->format('H:i'));
+        } finally {
+            date_default_timezone_set($previousPhpTz);
+            if ($previousEnv === false) {
+                putenv('APP_TIMEZONE');
+                unset($_ENV['APP_TIMEZONE'], $_SERVER['APP_TIMEZONE']);
+            } else {
+                putenv("APP_TIMEZONE={$previousEnv}");
+                $_ENV['APP_TIMEZONE'] = $previousEnv;
+                $_SERVER['APP_TIMEZONE'] = $previousEnv;
+            }
+        }
     }
 }

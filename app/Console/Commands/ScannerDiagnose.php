@@ -108,9 +108,7 @@ class ScannerDiagnose extends Command
 
         // 5. Active Scan Locks & State
         $this->line("<comment>[5] Active Scan Locks & Recent Session</comment>");
-        $activeLock = ScanLock::where('lock_key', 'stock_scanner_scan')
-            ->where('expires_at', '>', Carbon::now('Asia/Kolkata'))
-            ->first();
+        $activeLock = ScanLock::getActive('stock_scanner_scan');
 
         $latestScan = StockScan::latest('id')->first();
 

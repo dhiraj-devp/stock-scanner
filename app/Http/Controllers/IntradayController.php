@@ -42,9 +42,17 @@ class IntradayController extends Controller
 
     protected function buildViewData(Request $request): array
     {
+        $validated = $request->validate([
+            'date' => ['nullable', 'date'],
+            'strategy' => ['nullable', 'string'],
+            'direction' => ['nullable', 'string'],
+            'confirmation_time' => ['nullable', 'regex:/^([01]\d|2[0-3]):[0-5]\d$/'],
+            'method' => ['nullable', 'integer', 'in:1,2,3'],
+        ]);
+
         $nowIst = Carbon::now('Asia/Kolkata');
-        $tradingDate = $request->filled('date')
-            ? Carbon::parse((string) $request->input('date'), 'Asia/Kolkata')->toDateString()
+        $tradingDate = !empty($validated['date'])
+            ? Carbon::parse((string) $validated['date'], 'Asia/Kolkata')->toDateString()
             : $nowIst->toDateString();
 
         $session = IntradayTradingSession::with('directionSourceScan')
@@ -72,35 +80,36 @@ class IntradayController extends Controller
             ->orderBy('confirmation_candle_start_at')
             ->orderBy('symbol');
 
-        if ($request->filled('strategy')) {
-            $signalsQuery->where('strategy_code', strtoupper((string) $request->input('strategy')));
+        if (!empty($validated['strategy'])) {
+            $signalsQuery->where('strategy_code', strtoupper((string) $validated['strategy']));
         }
 
-        if ($request->filled('direction')) {
-            $signalsQuery->where('market_direction', strtoupper((string) $request->input('direction')));
+        if (!empty($validated['direction'])) {
+            $signalsQuery->where('market_direction', strtoupper((string) $validated['direction']));
         }
 
-        if ($request->filled('confirmation_time')) {
-            $timeInput = trim((string) $request->input('confirmation_time'));
-            $signalsQuery->whereTime('confirmation_candle_start_at', '>=', $timeInput . ':00')
-                ->whereTime('confirmation_candle_start_at', '<=', $timeInput . ':59');
+        if (!empty($validated['confirmation_time'])) {
+            $targetTime = trim((string) $validated['confirmation_time']);
+            $appTz = config('app.timezone', 'UTC');
+            $rangeStart = Carbon::createFromFormat('Y-m-d H:i:s', "{$tradingDate} {$targetTime}:00", 'Asia/Kolkata')
+                ->timezone($appTz)
+                ->format('Y-m-d H:i:s');
+            $rangeEnd = Carbon::createFromFormat('Y-m-d H:i:s', "{$tradingDate} {$targetTime}:59", 'Asia/Kolkata')
+                ->timezone($appTz)
+                ->format('Y-m-d H:i:s');
+
+            $signalsQuery->where(function ($q) use ($rangeStart, $rangeEnd) {
+                $q->whereBetween('confirmation_candle_start_at', [$rangeStart, $rangeEnd])
+                    ->orWhereBetween('confirmation_candle_end_at', [$rangeStart, $rangeEnd]);
+            });
         }
 
-        if ($request->filled('method')) {
-            $methodNum = (int) $request->input('method');
+        if (!empty($validated['method'])) {
+            $methodNum = (int) $validated['method'];
             $signalsQuery->whereHas('matches', fn ($q) => $q->where('method_number', $methodNum));
         }
 
         $allFilteredSignals = $signalsQuery->get();
-
-        // Filter out confirmation time in PHP if SQLite/driver timezone differences occur
-        if ($request->filled('confirmation_time')) {
-            $targetTime = trim((string) $request->input('confirmation_time'));
-            $allFilteredSignals = $allFilteredSignals->filter(function (IntradaySignal $sig) use ($targetTime) {
-                return $sig->confirmation_candle_start_at->copy()->timezone('Asia/Kolkata')->format('H:i') === $targetTime
-                    || $sig->confirmation_candle_end_at->copy()->timezone('Asia/Kolkata')->format('H:i') === $targetTime;
-            })->values();
-        }
 
         $matchedSignals = $allFilteredSignals->filter(fn (IntradaySignal $s) => $s->matches->isNotEmpty())->values();
         $otherSignals = $allFilteredSignals->filter(fn (IntradaySignal $s) => $s->matches->isEmpty())->values();
@@ -112,7 +121,10 @@ class IntradayController extends Controller
         $distinctMatchedStocks = IntradaySignal::where('trading_date', $tradingDate)->where('is_matched', true)->distinct('symbol')->count('symbol');
         $candlesStoredCount = IntradayCandle::where('trading_date', $tradingDate)->count();
 
-        $confirmationTimes = IntradaySignal::where('trading_date', $tradingDate)
+        $confirmationTimes = IntradaySignal::query()
+            ->select('confirmation_candle_start_at')
+            ->where('trading_date', $tradingDate)
+            ->distinct()
             ->orderBy('confirmation_candle_start_at')
             ->get()
             ->map(fn (IntradaySignal $s) => $s->confirmation_candle_start_at->copy()->timezone('Asia/Kolkata')->format('H:i'))

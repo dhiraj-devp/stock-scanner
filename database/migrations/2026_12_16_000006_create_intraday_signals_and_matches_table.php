@@ -17,8 +17,8 @@ return new class extends Migration
             $table->string('stock_name', 150);
             $table->string('strategy_code', 30)->index(); // STRATEGY_1, STRATEGY_2, STRATEGY_3
             $table->string('market_direction', 20)->index(); // BULLISH, BEARISH
-            $table->timestamp('confirmation_candle_start_at')->index();
-            $table->timestamp('confirmation_candle_end_at')->index();
+            $table->dateTime('confirmation_candle_start_at')->index();
+            $table->dateTime('confirmation_candle_end_at')->index();
             $table->decimal('confirmation_high', 14, 4);
             $table->decimal('confirmation_low', 14, 4);
             $table->unsignedBigInteger('confirmation_volume')->nullable();

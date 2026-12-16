@@ -57,8 +57,12 @@ class IntradayCandleService
     public function collectCompletedCandles(
         IntradayTradingSession $session,
         ?Carbon $asOfIst = null,
-        ?array $injectedCandles = null
+        ?array $injectedCandles = null,
+        ?callable $heartbeat = null
     ): array {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
         $nowIst = ($asOfIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
 
@@ -91,6 +95,10 @@ class IntradayCandleService
         $latestCandleEnd = null;
 
         foreach ($constituents as $constituent) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
+
             $symbol = strtoupper(trim((string) $constituent->symbol));
             if ($symbol === '') {
                 continue;
@@ -108,7 +116,12 @@ class IntradayCandleService
                     }
                 }
             } else {
-                $res = $this->provider->fetch5MinuteCandles($symbol, $sessionOpen, $effectiveEnd);
+                $res = $heartbeat !== null
+                    ? $this->provider->fetch5MinuteCandles($symbol, $sessionOpen, $effectiveEnd, $heartbeat)
+                    : $this->provider->fetch5MinuteCandles($symbol, $sessionOpen, $effectiveEnd);
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 if (!$res['success']) {
                     $errors[$symbol] = $res['message'];
                     $missingSymbols[] = $symbol;
@@ -140,6 +153,10 @@ class IntradayCandleService
                 if ($end->gt($effectiveEnd)) {
                     $skippedIncomplete++;
                     continue;
+                }
+
+                if ($heartbeat !== null) {
+                    $heartbeat();
                 }
 
                 $created = IntradayCandle::firstOrCreate(
@@ -182,6 +199,10 @@ class IntradayCandleService
         $statusLabel = $latestCandleEnd
             ? 'Collected through ' . $latestCandleEnd->format('H:i') . ' IST'
             : 'No completed candles available yet';
+
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
 
         $session->update([
             'candle_collection_status' => empty($errors) ? 'COMPLETED' : 'PARTIAL',

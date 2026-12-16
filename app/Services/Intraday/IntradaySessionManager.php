@@ -2,7 +2,9 @@
 
 namespace App\Services\Intraday;
 
+use App\Console\Commands\IntradayRecover;
 use App\Models\IntradayAutomationLog;
+use App\Models\IntradayPreviousDayLevel;
 use App\Models\IntradaySelectionSnapshot;
 use App\Models\IntradaySelectionSnapshotItem;
 use App\Models\IntradayTradingSession;
@@ -11,9 +13,12 @@ use App\Models\ScanCandidate;
 use App\Models\ScanLock;
 use App\Models\ScanSetting;
 use App\Models\StockScan;
+use App\Services\MarketData\UniverseManager;
 use App\Services\StockScanner\ScannerLogger;
 use App\Services\StockScanner\StockScanOrchestrator;
 use Carbon\Carbon;
+use Illuminate\Cache\NoLock;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Throwable;
 
@@ -27,13 +32,16 @@ class IntradaySessionManager
 
     protected PreviousTradingDayLevelService $levelService;
     protected ScannerLogger $logger;
+    protected UniverseManager $universeManager;
 
     public function __construct(
         ?PreviousTradingDayLevelService $levelService = null,
-        ?ScannerLogger $logger = null
+        ?ScannerLogger $logger = null,
+        ?UniverseManager $universeManager = null
     ) {
         $this->levelService = $levelService ?? app(PreviousTradingDayLevelService::class);
         $this->logger = $logger ?? app(ScannerLogger::class);
+        $this->universeManager = $universeManager ?? app(UniverseManager::class);
     }
 
     /**
@@ -61,8 +69,12 @@ class IntradaySessionManager
      */
     public function initializeSession(
         ?string $tradingDate = null,
-        ?array $injectedDailyCandles = null
+        ?array $injectedDailyCandles = null,
+        ?callable $heartbeat = null
     ): IntradayTradingSession {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $now = Carbon::now('Asia/Kolkata');
         $dateStr = $tradingDate ?: $now->toDateString();
         $directionMode = (string) ScanSetting::get('intraday_market_direction_mode', self::DIRECTION_MODE_SYNC_0930);
@@ -86,22 +98,176 @@ class IntradaySessionManager
         $session = IntradayTradingSession::firstOrCreate(
             ['trading_date' => $dateStr],
             [
-                'session_status' => IntradayTradingSession::STATUS_RUNNING,
+                'session_status' => IntradayTradingSession::STATUS_WAITING,
                 'direction_mode' => $directionMode,
-                'started_at' => $now,
             ]
         );
 
-        if ($session->session_status === IntradayTradingSession::STATUS_WAITING) {
+        if ($heartbeat !== null) {
+            $this->levelService->syncForSession($session, $injectedDailyCandles, $heartbeat);
+        } else {
+            $this->levelService->syncForSession($session, $injectedDailyCandles);
+        }
+
+        $check = $this->checkInitializationPrerequisite($dateStr, $session->fresh(), false);
+        if (!$check['levels_ready']) {
+            if ($session->session_status !== IntradayTradingSession::STATUS_COMPLETED) {
+                $session->update([
+                    'session_status' => IntradayTradingSession::STATUS_FAILED,
+                    'status_reason' => $check['reason'],
+                    'error_message' => $check['reason'],
+                ]);
+            }
+
+            throw new IncompleteInitializationException($check['reason']);
+        }
+
+        if ($session->session_status !== IntradayTradingSession::STATUS_COMPLETED) {
             $session->update([
                 'session_status' => IntradayTradingSession::STATUS_RUNNING,
                 'started_at' => $session->started_at ?? $now,
+                'status_reason' => null,
+                'error_message' => null,
             ]);
         }
 
-        $this->levelService->syncForSession($session, $injectedDailyCandles);
-
         return $session->fresh();
+    }
+
+    /**
+     * Check whether previous trading-day levels exist for every active F&O constituent (and session state if required).
+     *
+     * @return array{ready: bool, levels_ready: bool, required_count: int, present_count: int, missing_symbols: array<int, string>, session: ?IntradayTradingSession, reason: string}
+     */
+    public function checkInitializationPrerequisite(
+        string $tradingDate,
+        ?IntradayTradingSession $session = null,
+        bool $requireActiveSessionStatus = true
+    ): array {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        $session ??= IntradayTradingSession::where('trading_date', $dateStr)->first();
+
+        $requiredSymbols = $this->universeManager->getFnoConstituents()
+            ->pluck('symbol')
+            ->map(fn ($s) => strtoupper(trim((string) $s)))
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        $existingSymbols = IntradayPreviousDayLevel::where('trading_date', $dateStr)
+            ->pluck('symbol')
+            ->map(fn ($s) => strtoupper(trim((string) $s)))
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        $missing = array_values(array_diff($requiredSymbols, $existingSymbols));
+        $levelsReady = !empty($requiredSymbols) && empty($missing);
+
+        $sessionReady = !$requireActiveSessionStatus
+            || ($session !== null && in_array($session->session_status, [
+                IntradayTradingSession::STATUS_RUNNING,
+                IntradayTradingSession::STATUS_COMPLETED,
+            ], true));
+
+        $ready = $levelsReady && $sessionReady;
+
+        $reason = '';
+        if (!$ready) {
+            if (empty($requiredSymbols)) {
+                $reason = "Session initialization incomplete for {$dateStr}: F&O universe has no active symbols.";
+            } elseif (!empty($missing)) {
+                $sample = implode(', ', array_slice($missing, 0, 5));
+                $suffix = count($missing) > 5 ? ' (+' . (count($missing) - 5) . ' more)' : '';
+                $reason = "Session initialization incomplete for {$dateStr}: missing previous trading-day levels for " . count($missing) . " F&O symbol(s) [{$sample}{$suffix}]. Retry after initialization completes.";
+            } elseif ($session === null) {
+                $reason = "Session for {$dateStr} has not been initialized yet. Retry after initialization completes.";
+            } else {
+                $reason = "Session for {$dateStr} is not initialized (status: {$session->session_status}). Retry after initialization completes.";
+            }
+        }
+
+        return [
+            'ready' => $ready,
+            'levels_ready' => $levelsReady,
+            'required_count' => count($requiredSymbols),
+            'present_count' => count($existingSymbols),
+            'missing_symbols' => $missing,
+            'session' => $session,
+            'reason' => $reason,
+        ];
+    }
+
+    /**
+     * Enforce that the trading session and all required previous-day levels are initialized before execution.
+     * Never invokes initializeSession() or syncForSession().
+     *
+     * @throws IncompleteInitializationException
+     */
+    public function requireInitializedSession(string $tradingDate, bool $allowHolidaySkip = false): IntradayTradingSession
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+
+        if ($allowHolidaySkip) {
+            $tradingDayCheck = $this->isValidTradingDay($dateStr);
+            if (!$tradingDayCheck['valid']) {
+                $directionMode = (string) ScanSetting::get('intraday_market_direction_mode', self::DIRECTION_MODE_SYNC_0930);
+                return IntradayTradingSession::updateOrCreate(
+                    ['trading_date' => $dateStr],
+                    [
+                        'session_status' => IntradayTradingSession::STATUS_SKIPPED,
+                        'direction_mode' => $directionMode,
+                        'status_reason' => $tradingDayCheck['reason'],
+                        'strategy_1_status' => 'SKIPPED',
+                        'strategy_2_status' => 'SKIPPED',
+                        'strategy_3_status' => 'SKIPPED',
+                        'matching_status' => 'SKIPPED',
+                    ]
+                );
+            }
+        }
+
+        $check = $this->checkInitializationPrerequisite($dateStr, null, true);
+        if (!$check['ready'] || $check['session'] === null) {
+            throw new IncompleteInitializationException($check['reason']);
+        }
+
+        return $check['session'];
+    }
+
+    /**
+     * Detect whether the shared initialization overlap lock is currently held for $tradingDate.
+     */
+    public static function isInitializationLockHeld(string $tradingDate): bool
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        $lock = Cache::lock(IntradayRecover::INIT_OVERLAP_KEY_PREFIX . $dateStr, 5);
+        if ($lock instanceof NoLock) {
+            return false;
+        }
+
+        if ($lock->get()) {
+            $lock->release();
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Assert previous-day levels for a given session are complete before candle/strategy evaluation.
+     *
+     * @throws IncompleteInitializationException
+     */
+    public function assertPreviousDayLevelsReady(IntradayTradingSession $session): void
+    {
+        $dateStr = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
+        $check = $this->checkInitializationPrerequisite($dateStr, $session, true);
+        if (!$check['ready']) {
+            throw new IncompleteInitializationException($check['reason']);
+        }
     }
 
     /**
@@ -117,7 +283,8 @@ class IntradaySessionManager
         ?array $injectedQuotes = null,
         ?array $injectedSectorIndexQuotes = null,
         ?array $injectedContractOi = null,
-        int $lockWaitSeconds = 120
+        int $lockWaitSeconds = 120,
+        ?callable $heartbeat = null
     ): array {
         if (!in_array($slot, self::VALID_SLOTS, true)) {
             throw new \InvalidArgumentException("Invalid scheduled stock-selection slot '{$slot}'. Allowed: 09:20, 09:25, 09:30.");
@@ -156,8 +323,13 @@ class IntradaySessionManager
             ->first();
 
         if ($existingCompleted) {
+            $session = IntradayTradingSession::where('trading_date', $dateStr)->first();
+            if ($session && empty($session->market_direction)) {
+                $this->syncSessionDirectionFromScan($session, $existingCompleted, $slot);
+            }
+
             $snapshot = $slot === '09:30'
-                ? $this->ensureImmutableFinalSnapshot($dateStr, $existingCompleted)
+                ? $this->ensureImmutableFinalSnapshot($dateStr, $existingCompleted, $session)
                 : null;
 
             return [
@@ -170,14 +342,38 @@ class IntradaySessionManager
 
         // Serialize against any active ScanLock without weakening concurrency protection
         $waitDeadline = time() + max(0, $lockWaitSeconds);
-        while (ScanLock::where('lock_key', 'stock_scanner_scan')->where('expires_at', '>', Carbon::now('Asia/Kolkata'))->exists()) {
-            if (time() >= $waitDeadline) {
-                throw new \RuntimeException("Timed out waiting for active ScanLock before scheduled slot {$slot}.");
+        while (ScanLock::isActive('stock_scanner_scan')) {
+            if ($lockWaitSeconds <= 0 || time() >= $waitDeadline) {
+                throw new ScanLockBusyException(
+                    "Timed out waiting for active ScanLock before scheduled slot {$slot}. Please retry once the active scan completes."
+                );
+            }
+            if ($heartbeat !== null) {
+                $heartbeat();
             }
             sleep(2);
         }
 
-        $session = $this->initializeSession($dateStr);
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
+
+        try {
+            $session = $this->requireInitializedSession($dateStr, false);
+        } catch (IncompleteInitializationException $e) {
+            IntradayAutomationLog::create([
+                'intraday_session_id' => IntradayTradingSession::where('trading_date', $dateStr)->value('id'),
+                'trading_date' => $dateStr,
+                'job_type' => 'STOCK_SELECTION_SCAN',
+                'scheduled_slot' => $slot,
+                'scheduled_time' => $scheduledTime,
+                'actual_start_at' => Carbon::now('Asia/Kolkata'),
+                'completed_at' => Carbon::now('Asia/Kolkata'),
+                'status' => 'FAILED',
+                'error_message' => $e->getMessage(),
+            ]);
+            throw $e;
+        }
         $autoLog = IntradayAutomationLog::create([
             'intraday_session_id' => $session->id,
             'trading_date' => $dateStr,
@@ -190,7 +386,10 @@ class IntradaySessionManager
 
         try {
             $orch = $orchestrator ?? app(StockScanOrchestrator::class);
-            $scan = $orch->execute('cron', $injectedQuotes, $injectedSectorIndexQuotes, $injectedContractOi);
+            // Match scheduled ScanLock TTL (330s) to RunScheduledStockScanJob overlap expiry (< DB_QUEUE_RETRY_AFTER=420s)
+            $scan = $heartbeat !== null
+                ? $orch->execute('cron', $injectedQuotes, $injectedSectorIndexQuotes, $injectedContractOi, 330, $heartbeat)
+                : $orch->execute('cron', $injectedQuotes, $injectedSectorIndexQuotes, $injectedContractOi, 330);
 
             $scan->update([
                 'scan_date' => $dateStr,
@@ -220,6 +419,9 @@ class IntradaySessionManager
             // Create immutable 09:30 snapshot on Run 3
             $snapshot = null;
             if ($slot === '09:30') {
+                if ($heartbeat !== null) {
+                    $heartbeat();
+                }
                 $snapshot = $this->ensureImmutableFinalSnapshot($dateStr, $scan, $session);
             }
 

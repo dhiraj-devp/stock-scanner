@@ -13,6 +13,7 @@ use App\Models\Sector;
 use App\Models\SectorSnapshot;
 use App\Models\Stock;
 use App\Models\StockScan;
+use App\Services\Intraday\RecoveryLockException;
 use App\Services\MarketData\GrowwMarketDataProvider;
 use App\Services\MarketData\MarketBreadthCalculator;
 use App\Services\MarketData\MarketDirectionResolver;
@@ -34,6 +35,8 @@ class StockScanOrchestrator
     protected Method3SectorHeatmap $method3;
     protected CommonStockCalculator $commonCalculator;
     protected ScannerLogger $logger;
+    /** @var callable|null */
+    protected $activeScanHeartbeat = null;
 
     public function __construct(
         ?GrowwMarketDataProvider $provider = null,
@@ -60,7 +63,7 @@ class StockScanOrchestrator
     /**
      * Start a new scan: creates StockScan record in STAGE_1_INITIALIZATION and acquires lock.
      */
-    public function startScan(string $scanType = 'manual'): StockScan
+    public function startScan(string $scanType = 'manual', int $lockTtlSeconds = 600): StockScan
     {
         $now = Carbon::now('Asia/Kolkata');
         $scanDate = $now->toDateString();
@@ -68,7 +71,7 @@ class StockScanOrchestrator
         $lockKey = 'stock_scanner_scan';
 
         // Check scan lock (prevent concurrent executions)
-        if (!ScanLock::acquire($lockKey, $scanRef, 600)) {
+        if (!ScanLock::acquire($lockKey, $scanRef, $lockTtlSeconds)) {
             $blockedScan = StockScan::create([
                 'scan_reference' => $scanRef,
                 'scan_date' => $scanDate,
@@ -176,6 +179,21 @@ class StockScanOrchestrator
                 default:
                     return $this->formatStatusResponse($scan, 'Scan completed');
             }
+        } catch (RecoveryLockException $e) {
+            $scan->update([
+                'scan_status' => 'failed',
+                'error_message' => $e->getMessage(),
+                'completed_at' => Carbon::now('Asia/Kolkata'),
+            ]);
+
+            $this->logger->error('SYSTEM', "Stage {$scan->execution_stage} aborted on lock loss: {$e->getMessage()}", [
+                'exception' => $e,
+                'stage' => $scan->execution_stage,
+            ]);
+
+            ScanLock::release($lockKey, $scan->scan_reference);
+
+            throw $e;
         } catch (Throwable $e) {
             $scan->update([
                 'scan_status' => 'failed',
@@ -401,7 +419,9 @@ class StockScanOrchestrator
         ]);
 
         // Fetch quotes using GrowwMarketDataProvider
-        $batchQuotes = $this->provider->getQuotes($batchSymbols, 'CASH', 'NSE', $scan->id);
+        $batchQuotes = $this->activeScanHeartbeat !== null
+            ? $this->provider->getQuotes($batchSymbols, 'CASH', 'NSE', $scan->id, $this->activeScanHeartbeat)
+            : $this->provider->getQuotes($batchSymbols, 'CASH', 'NSE', $scan->id);
 
         // Save batch quotes to persistent disk cache
         $this->saveCachedQuotes($scan->id, $batchQuotes);
@@ -620,7 +640,15 @@ class StockScanOrchestrator
                     $collected = $details['method1_contract_oi'] ?? [];
 
                     foreach ($chunk as $contract) {
-                        $quoteRes = $this->provider->getQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id);
+                        if ($this->activeScanHeartbeat !== null) {
+                            ($this->activeScanHeartbeat)();
+                        }
+                        $quoteRes = $this->activeScanHeartbeat !== null
+                            ? $this->provider->getQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id, $this->activeScanHeartbeat)
+                            : $this->provider->getQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id);
+                        if ($this->activeScanHeartbeat !== null) {
+                            ($this->activeScanHeartbeat)();
+                        }
                         if ($quoteRes['success'] && isset($quoteRes['data'])) {
                             $qData = $quoteRes['data'];
                             $prevOi = (float) ($qData['previous_open_interest'] ?? 0.0);
@@ -819,21 +847,41 @@ class StockScanOrchestrator
         string $scanType = 'manual',
         ?array $injectedQuotes = null,
         ?array $injectedSectorIndexQuotes = null,
-        ?array $injectedContractOi = null
+        ?array $injectedContractOi = null,
+        int $lockTtlSeconds = 600,
+        ?callable $heartbeat = null
     ): StockScan {
-        $scan = $this->startScan($scanType);
+        $scan = $this->startScan($scanType, $lockTtlSeconds);
 
         if ($scan->scan_status === 'blocked') {
             return $scan;
         }
 
-        while ($scan->scan_status === 'running' && $scan->execution_stage !== StockScan::STAGE_13_COMPLETED) {
-            $res = $this->processNextStage($scan, $injectedQuotes, $injectedSectorIndexQuotes, $injectedContractOi);
-            $scan->refresh();
-
-            if (!$res['success'] || in_array($scan->scan_status, ['failed', 'blocked'])) {
-                break;
+        $this->activeScanHeartbeat = function () use ($scan, $lockTtlSeconds, $heartbeat): void {
+            if ($heartbeat !== null) {
+                $heartbeat();
             }
+
+            if (!ScanLock::renew('stock_scanner_scan', $scan->scan_reference, $lockTtlSeconds)) {
+                throw new RecoveryLockException(
+                    "Lost ScanLock ownership during scan execution ({$scan->scan_reference})."
+                );
+            }
+        };
+
+        try {
+            while ($scan->scan_status === 'running' && $scan->execution_stage !== StockScan::STAGE_13_COMPLETED) {
+                ($this->activeScanHeartbeat)();
+                $res = $this->processNextStage($scan, $injectedQuotes, $injectedSectorIndexQuotes, $injectedContractOi);
+                $scan->refresh();
+
+                if (!$res['success'] || in_array($scan->scan_status, ['failed', 'blocked'])) {
+                    break;
+                }
+            }
+        } finally {
+            $this->activeScanHeartbeat = null;
+            ScanLock::release('stock_scanner_scan', $scan->scan_reference);
         }
 
         return $scan;

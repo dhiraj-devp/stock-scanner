@@ -38,8 +38,11 @@ class IntradayStrategy1FirstCandleBreakout
      *
      * @return array{status: string, signals_created: int, evaluated: int, message: string, rejections: array<string, string>}
      */
-    public function evaluateSession(IntradayTradingSession $session, ?Carbon $asOfIst = null): array
+    public function evaluateSession(IntradayTradingSession $session, ?Carbon $asOfIst = null, ?callable $heartbeat = null): array
     {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
         $nowIst = ($asOfIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
 
@@ -108,6 +111,9 @@ class IntradayStrategy1FirstCandleBreakout
         $rejections = [];
 
         foreach ($candlesBySymbol as $symbol => $symbolCandles) {
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
             $evaluated++;
             $eval = $this->evaluateSymbol(
                 $direction,
@@ -123,6 +129,10 @@ class IntradayStrategy1FirstCandleBreakout
 
             /** @var IntradayCandle $secondCandle */
             $secondCandle = $eval['confirmation_candle'];
+
+            if ($heartbeat !== null) {
+                $heartbeat();
+            }
 
             $signal = IntradaySignal::firstOrCreate(
                 [
@@ -152,6 +162,10 @@ class IntradayStrategy1FirstCandleBreakout
         $totalSignals = IntradaySignal::where('trading_date', $tradingDate)
             ->where('strategy_code', IntradaySignal::STRATEGY_1)
             ->count();
+
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
 
         $finalStatus = $totalSignals > 0 ? 'COMPLETED' : 'NO_SIGNALS_FOUND';
         $session->update(['strategy_1_status' => $finalStatus]);

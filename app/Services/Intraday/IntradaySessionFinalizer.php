@@ -21,8 +21,12 @@ class IntradaySessionFinalizer
     public function finalize(
         IntradayTradingSession $session,
         ?array $injectedCandles = null,
-        ?array $injectedDailyCandles = null
+        ?array $injectedDailyCandles = null,
+        ?callable $heartbeat = null
     ): array {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
 
         if ($session->session_status === IntradayTradingSession::STATUS_SKIPPED) {
@@ -35,7 +39,11 @@ class IntradaySessionFinalizer
         $cutoffIst = Carbon::parse($tradingDate . ' 11:00:00', 'Asia/Kolkata');
 
         // Run final cycle pinned at exactly 11:00:00 IST
-        $cycleResult = $this->processor->processCycle($session, $cutoffIst, $injectedCandles, $injectedDailyCandles);
+        $cycleResult = $this->processor->processCycle($session, $cutoffIst, $injectedCandles, $injectedDailyCandles, $heartbeat);
+
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
 
         $session->refresh();
 
