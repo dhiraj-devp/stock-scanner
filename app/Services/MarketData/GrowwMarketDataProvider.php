@@ -123,6 +123,11 @@ class GrowwMarketDataProvider
         return $this->rateLimiter;
     }
 
+    public function getMaxSingleRequestBlockingSeconds(): float
+    {
+        return self::calculateWorstCaseBlockingSeconds($this->timeout, $this->retryCount);
+    }
+
     /**
      * Parse an HTTP Retry-After header (numeric seconds or RFC HTTP-date) preserving valid long
      * provider cooldowns up to MAX_SHARED_COOLDOWN_SECONDS (never truncating to MAX_RETRY_WAIT_SECONDS).

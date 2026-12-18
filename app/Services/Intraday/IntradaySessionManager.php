@@ -17,14 +17,21 @@ use App\Services\MarketData\UniverseManager;
 use App\Services\StockScanner\ScannerLogger;
 use App\Services\StockScanner\StockScanOrchestrator;
 use Carbon\Carbon;
+use Illuminate\Bus\Batch;
+use Illuminate\Cache\DatabaseStore;
 use Illuminate\Cache\NoLock;
+use Illuminate\Cache\RedisStore;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class IntradaySessionManager
 {
     public const VALID_SLOTS = ['09:20', '09:25', '09:30'];
+    public const INIT_BATCH_MARKER_TTL_SECONDS = 900;
+    public const INIT_BATCH_STALE_SECONDS = 600;
 
     public const DIRECTION_MODE_SYNC_0930 = 'SYNC_SCHEDULED_SCANS_LOCK_0930';
     public const DIRECTION_MODE_FIXED_0920 = 'FIXED_FIRST_SCAN_0920';
@@ -131,7 +138,126 @@ class IntradaySessionManager
             ]);
         }
 
+        self::clearInitializationBatchMarker($dateStr);
+
         return $session->fresh();
+    }
+
+    /**
+     * Ensure session record exists and compute missing active F&O symbols for chunked initialization.
+     *
+     * @return array{session: IntradayTradingSession, levels_ready: bool, required_count: int, present_count: int, missing_symbols: array<int, string>, reason: string}
+     */
+    public function prepareChunkedInitialization(string $tradingDate): array
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        $directionMode = (string) ScanSetting::get('intraday_market_direction_mode', self::DIRECTION_MODE_SYNC_0930);
+
+        $session = IntradayTradingSession::firstOrCreate(
+            ['trading_date' => $dateStr],
+            [
+                'session_status' => IntradayTradingSession::STATUS_WAITING,
+                'direction_mode' => $directionMode,
+            ]
+        );
+
+        $check = $this->checkInitializationPrerequisite($dateStr, $session->fresh(), false);
+
+        return [
+            'session' => $session->fresh(),
+            'levels_ready' => $check['levels_ready'],
+            'required_count' => $check['required_count'],
+            'present_count' => $check['present_count'],
+            'missing_symbols' => $check['missing_symbols'],
+            'reason' => $check['reason'],
+        ];
+    }
+
+    /**
+     * Finalize chunked previous-day-level batch initialization only after checking both
+     * 100% symbol coverage and zero failed/cancelled batch chunks.
+     */
+    public function completeBatchInitialization(string $tradingDate, Batch $batch, ?int $automationLogId = null): void
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        $now = Carbon::now('Asia/Kolkata');
+
+        self::clearInitializationBatchMarker($dateStr, $batch->id);
+
+        $session = IntradayTradingSession::where('trading_date', $dateStr)->first();
+        $check = $this->checkInitializationPrerequisite($dateStr, $session, false);
+        $freshBatch = $batch->fresh() ?? $batch;
+
+        $levelsReady = (bool) $check['levels_ready'];
+        $hasFailures = $freshBatch->hasFailures() || $freshBatch->cancelled();
+        $succeeded = $levelsReady && !$hasFailures;
+
+        $log = $automationLogId ? IntradayAutomationLog::find($automationLogId) : null;
+        $payload = array_merge((array) ($log?->payload ?? []), [
+            'batch_id' => $freshBatch->id,
+            'total_jobs' => $freshBatch->totalJobs,
+            'pending_jobs' => $freshBatch->pendingJobs,
+            'failed_jobs' => $freshBatch->failedJobs,
+            'cancelled' => $freshBatch->cancelled(),
+            'present_count' => $check['present_count'],
+            'required_count' => $check['required_count'],
+        ]);
+
+        if ($succeeded) {
+            if ($session && !in_array($session->session_status, [
+                IntradayTradingSession::STATUS_COMPLETED,
+                IntradayTradingSession::STATUS_SKIPPED,
+            ], true)) {
+                $session->update([
+                    'session_status' => IntradayTradingSession::STATUS_RUNNING,
+                    'started_at' => $session->started_at ?? $now,
+                    'status_reason' => null,
+                    'error_message' => null,
+                ]);
+            }
+
+            if ($log) {
+                $log->update([
+                    'intraday_session_id' => $session?->id,
+                    'status' => 'COMPLETED',
+                    'completed_at' => $now,
+                    'error_message' => null,
+                    'payload' => $payload,
+                ]);
+            }
+
+            return;
+        }
+
+        if (!$levelsReady) {
+            $errorMsg = $check['reason'];
+            if ($hasFailures) {
+                $errorMsg .= " (batch {$freshBatch->id} recorded {$freshBatch->failedJobs} failed chunk(s)).";
+            }
+        } else {
+            $errorMsg = "Session initialization batch {$freshBatch->id} failed ({$freshBatch->failedJobs} failed chunk(s)).";
+        }
+
+        if ($session && !in_array($session->session_status, [
+            IntradayTradingSession::STATUS_COMPLETED,
+            IntradayTradingSession::STATUS_SKIPPED,
+        ], true)) {
+            $session->update([
+                'session_status' => IntradayTradingSession::STATUS_FAILED,
+                'status_reason' => $errorMsg,
+                'error_message' => $errorMsg,
+            ]);
+        }
+
+        if ($log) {
+            $log->update([
+                'intraday_session_id' => $session?->id,
+                'status' => 'FAILED',
+                'completed_at' => $now,
+                'error_message' => $errorMsg,
+                'payload' => $payload,
+            ]);
+        }
     }
 
     /**
@@ -237,23 +363,310 @@ class IntradaySessionManager
         return $check['session'];
     }
 
+    public static function activeBatchCacheKey(string $tradingDate): string
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        return 'intraday_init_batch_active_' . $dateStr;
+    }
+
+    public static function markInitializationBatchActive(string $tradingDate, string $batchId, int $ttlSeconds = self::INIT_BATCH_MARKER_TTL_SECONDS): void
+    {
+        Cache::put(
+            self::activeBatchCacheKey($tradingDate),
+            [
+                'batch_id' => $batchId,
+                'heartbeat_at' => Carbon::now()->getTimestamp(),
+            ],
+            max(self::INIT_BATCH_MARKER_TTL_SECONDS, $ttlSeconds)
+        );
+    }
+
+    public static function clearInitializationBatchMarker(string $tradingDate, ?string $onlyBatchId = null): void
+    {
+        $key = self::activeBatchCacheKey($tradingDate);
+        if ($onlyBatchId !== null) {
+            $current = Cache::get($key);
+            if (!is_array($current) || ($current['batch_id'] ?? null) !== $onlyBatchId) {
+                return;
+            }
+        }
+
+        Cache::forget($key);
+    }
+
     /**
-     * Detect whether the shared initialization overlap lock is currently held for $tradingDate.
+     * Authoritatively determine whether an initialization batch is active for $tradingDate.
+     * Inspects job_batches, configured database queue table, actual job payload retryUntil,
+     * reservation recovery window (retry_after), and read-only lock status without cancelling
+     * legitimately queued/delayed jobs waiting for periodic workers.
+     */
+    public static function hasActiveInitializationBatch(string $tradingDate): bool
+    {
+        $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
+        $marker = Cache::get(self::activeBatchCacheKey($dateStr));
+        $markerBatchId = (is_array($marker) && !empty($marker['batch_id'])) ? (string) $marker['batch_id'] : null;
+
+        $batch = null;
+        try {
+            if ($markerBatchId !== null) {
+                $candidate = Bus::findBatch($markerBatchId);
+                if ($candidate && !$candidate->finished() && !$candidate->cancelled() && ($candidate->pendingJobs - $candidate->failedJobs) > 0) {
+                    $batch = $candidate;
+                }
+            }
+
+            if ($batch === null) {
+                $batchConnection = config('queue.batching.database');
+                $batchTable = (string) (config('queue.batching.table') ?: 'job_batches');
+
+                $row = DB::connection($batchConnection ?: null)
+                    ->table($batchTable)
+                    ->useWritePdo()
+                    ->where('name', "intraday_init_{$dateStr}")
+                    ->whereNull('cancelled_at')
+                    ->whereNull('finished_at')
+                    ->whereRaw('(pending_jobs - failed_jobs) > 0')
+                    ->orderByDesc('created_at')
+                    ->orderByDesc('id')
+                    ->first();
+
+                if ($row !== null) {
+                    $candidate = Bus::findBatch((string) $row->id);
+                    if ($candidate && !$candidate->finished() && !$candidate->cancelled() && ($candidate->pendingJobs - $candidate->failedJobs) > 0) {
+                        $batch = $candidate;
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            Log::warning("[IntradaySessionManager] Unable to inspect batch state for {$dateStr}: {$e->getMessage()}");
+            return true;
+        }
+
+        if ($batch === null) {
+            Cache::forget(self::activeBatchCacheKey($dateStr));
+            return false;
+        }
+
+        $nowTs = Carbon::now()->getTimestamp();
+        $heartbeatTs = ($markerBatchId === $batch->id && is_array($marker) && isset($marker['heartbeat_at']))
+            ? (int) $marker['heartbeat_at']
+            : 0;
+        $batchCreatedTs = $batch->createdAt ? $batch->createdAt->getTimestamp() : 0;
+        $lastProgressTs = ($batchCreatedTs > 0 && $batchCreatedTs <= $nowTs)
+            ? max($heartbeatTs, $batchCreatedTs)
+            : $heartbeatTs;
+
+        $initLogTs = IntradayAutomationLog::where('trading_date', $dateStr)
+            ->where('job_type', 'INTRADAY_SESSION_INIT')
+            ->where('status', 'RUNNING')
+            ->latest('id')
+            ->value('updated_at');
+        if ($initLogTs) {
+            $logUnix = Carbon::parse($initLogTs)->getTimestamp();
+            if ($logUnix <= $nowTs) {
+                $lastProgressTs = max($lastProgressTs, $logUnix);
+            }
+        }
+
+        if ($lastProgressTs === 0) {
+            $lastProgressTs = $nowTs;
+        }
+
+        $rawChunkLockKeys = [];
+        $totalChunks = max(1, (int) $batch->totalJobs);
+        for ($i = 0; $i < $totalChunks; $i++) {
+            $rawChunkLockKeys[] = "laravel-queue-overlap:intraday_init_chunk_{$dateStr}_{$i}";
+        }
+
+        $chunkLockActive = self::areAnyLocksActiveReadOnly($rawChunkLockKeys, $nowTs);
+        if ($chunkLockActive === null || $chunkLockActive === true) {
+            // Either a chunk worker holds an active overlap lock or lock state cannot be read reliably: fail safe
+            return true;
+        }
+
+        $defaultQueueConn = (string) config('queue.default', 'database');
+        $queueDriver = (string) config("queue.connections.{$defaultQueueConn}.driver", $defaultQueueConn);
+
+        if ($queueDriver === 'database') {
+            $dbQueueConnection = config("queue.connections.{$defaultQueueConn}.connection");
+            $dbQueueTable = (string) (config("queue.connections.{$defaultQueueConn}.table") ?: 'jobs');
+            $retryAfter = max(1, (int) (config("queue.connections.{$defaultQueueConn}.retry_after") ?? 420));
+
+            try {
+                $dbJobs = DB::connection($dbQueueConnection)
+                    ->table($dbQueueTable)
+                    ->where('queue', 'intraday')
+                    ->where('payload', 'like', '%' . $batch->id . '%')
+                    ->get(['created_at', 'available_at', 'reserved_at', 'payload']);
+            } catch (Throwable $e) {
+                Log::warning("[IntradaySessionManager] Unable to inspect queue table [{$dbQueueTable}] for batch [{$batch->id}]: {$e->getMessage()}");
+                return true;
+            }
+
+            if ($dbJobs->isNotEmpty()) {
+                $hasValidUnreservedJob = false;
+                $hasRecoverableReservedJob = false;
+                $hasStuckReservedJob = false;
+                $hasExpiredJob = false;
+                $reservedRecoveryWindow = max($retryAfter + 180, self::INIT_BATCH_STALE_SECONDS);
+
+                foreach ($dbJobs as $jobRow) {
+                    $decoded = json_decode((string) $jobRow->payload, true);
+                    $retryUntilTs = (is_array($decoded) && isset($decoded['retryUntil']) && is_numeric($decoded['retryUntil']))
+                        ? (int) $decoded['retryUntil']
+                        : null;
+
+                    $isExpiredByRetryUntil = ($retryUntilTs !== null && $nowTs > $retryUntilTs);
+                    if ($isExpiredByRetryUntil) {
+                        $hasExpiredJob = true;
+                        continue;
+                    }
+
+                    if ($jobRow->reserved_at !== null) {
+                        $reservedTs = (int) $jobRow->reserved_at;
+                        if ($reservedTs <= $nowTs && ($nowTs - $reservedTs) > $reservedRecoveryWindow) {
+                            $hasStuckReservedJob = true;
+                        } else {
+                            $hasRecoverableReservedJob = true;
+                        }
+                    } else {
+                        // Ready (available_at <= now) or delayed (available_at > now) unreserved job with non-expired retryUntil
+                        $hasValidUnreservedJob = true;
+                    }
+                }
+
+                if ($hasValidUnreservedJob || $hasRecoverableReservedJob) {
+                    return true;
+                }
+
+                $abandonReason = $hasExpiredJob && !$hasStuckReservedJob
+                    ? "Initialization batch {$batch->id} remaining chunk jobs expired past retryUntil and were cancelled for recovery."
+                    : "Initialization batch {$batch->id} reserved chunk jobs stalled past retry_after ({$retryAfter}s) recovery window and were cancelled for recovery.";
+            } else {
+                // Zero matching queue rows: allow 60s dispatch grace before declaring orphaned
+                if (($nowTs - $lastProgressTs) <= 60) {
+                    return true;
+                }
+
+                $abandonReason = "Initialization batch {$batch->id} lost all pending queue jobs before completion and was cancelled for recovery.";
+            }
+        } else {
+            Log::warning("[IntradaySessionManager] Unsupported queue driver [{$queueDriver}] for batch state inspection [{$batch->id}]; preserving active batch.");
+            return true;
+        }
+
+        // Genuinely abandoned or expired batch: cancel safely and mark automation log / session FAILED
+        try {
+            $batch->cancel();
+        } catch (Throwable) {
+            // Best effort cleanup of abandoned batch
+        }
+        self::clearInitializationBatchMarker($dateStr, $batch->id);
+
+        $nowIst = Carbon::now('Asia/Kolkata');
+        $initLogs = IntradayAutomationLog::where('trading_date', $dateStr)
+            ->where('job_type', 'INTRADAY_SESSION_INIT')
+            ->where('status', 'RUNNING')
+            ->get();
+
+        foreach ($initLogs as $logRow) {
+            $logBatchId = is_array($logRow->payload) ? ($logRow->payload['batch_id'] ?? null) : null;
+            if ($logBatchId === null || $logBatchId === $batch->id) {
+                $logRow->update([
+                    'status' => 'FAILED',
+                    'completed_at' => $nowIst,
+                    'error_message' => $abandonReason,
+                ]);
+            }
+        }
+
+        $session = IntradayTradingSession::where('trading_date', $dateStr)->first();
+        if ($session && !in_array($session->session_status, [
+            IntradayTradingSession::STATUS_COMPLETED,
+            IntradayTradingSession::STATUS_SKIPPED,
+            IntradayTradingSession::STATUS_RUNNING,
+        ], true)) {
+            $session->update([
+                'session_status' => IntradayTradingSession::STATUS_FAILED,
+                'status_reason' => $abandonReason,
+                'error_message' => $abandonReason,
+            ]);
+        }
+
+        return false;
+    }
+
+    /**
+     * Read-only inspection of lock keys without acquiring/releasing cache_locks rows.
+     * Returns null when lock storage inspection fails (caller must fail safely).
+     *
+     * @param array<int, string> $rawLockKeys
+     */
+    protected static function areAnyLocksActiveReadOnly(array $rawLockKeys, int $nowTs): ?bool
+    {
+        if (empty($rawLockKeys)) {
+            return false;
+        }
+
+        try {
+            $storeName = (string) config('cache.default', 'database');
+            $store = Cache::store($storeName)->getStore();
+
+            if ($store instanceof DatabaseStore) {
+                $conn = $store->getLockConnection() ?? $store->getConnection();
+                $lockTable = (string) (config("cache.stores.{$storeName}.lock_table") ?: 'cache_locks');
+                $prefixed = array_map(fn (string $k) => $store->getPrefix() . $k, $rawLockKeys);
+
+                return $conn->table($lockTable)
+                    ->whereIn('key', $prefixed)
+                    ->where('expiration', '>', $nowTs)
+                    ->exists();
+            }
+
+            if ($store instanceof RedisStore) {
+                $conn = $store->lockConnection();
+                foreach ($rawLockKeys as $rawKey) {
+                    if ((int) $conn->exists($store->getPrefix() . $rawKey) > 0) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        } catch (Throwable $e) {
+            Log::warning("[IntradaySessionManager] Failed read-only lock inspection: {$e->getMessage()}");
+            return null;
+        }
+
+        foreach ($rawLockKeys as $rawKey) {
+            $lock = Cache::lock($rawKey, 5);
+            if (!($lock instanceof NoLock)) {
+                if (!$lock->get()) {
+                    return true;
+                }
+                $lock->release();
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Detect whether the shared initialization overlap lock or an active initialization batch is held for $tradingDate.
      */
     public static function isInitializationLockHeld(string $tradingDate): bool
     {
         $dateStr = Carbon::parse($tradingDate, 'Asia/Kolkata')->toDateString();
-        $lock = Cache::lock(IntradayRecover::INIT_OVERLAP_KEY_PREFIX . $dateStr, 5);
-        if ($lock instanceof NoLock) {
-            return false;
+        $nowTs = Carbon::now()->getTimestamp();
+        $initLockActive = self::areAnyLocksActiveReadOnly(
+            [IntradayRecover::INIT_OVERLAP_KEY_PREFIX . $dateStr],
+            $nowTs
+        );
+
+        if ($initLockActive === null || $initLockActive === true) {
+            return true;
         }
 
-        if ($lock->get()) {
-            $lock->release();
-            return false;
-        }
-
-        return true;
+        return self::hasActiveInitializationBatch($dateStr);
     }
 
     /**

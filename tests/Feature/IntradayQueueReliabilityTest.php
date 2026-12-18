@@ -1628,36 +1628,45 @@ class IntradayQueueReliabilityTest extends TestCase
         $baseNow = Carbon::parse("{$this->tradingDate} 09:15:00", 'Asia/Kolkata');
         Carbon::setTestNow($baseNow);
 
-        $initKey = IntradayRecover::INIT_OVERLAP_KEY_PREFIX . $this->tradingDate;
-        $initDbKey = Cache::store('database')->getPrefix() . $initKey;
-        $blockedPast210s = false;
+        $chunkKey = "laravel-queue-overlap:intraday_init_chunk_{$this->tradingDate}_0";
+        $chunkDbKey = Cache::store('database')->getPrefix() . $chunkKey;
+        $blockedPast260s = false;
         $expiryExtended = false;
 
         $levelMock = $this->createMock(PreviousTradingDayLevelService::class);
         $levelMock->expects($this->once())
-            ->method('syncForSession')
-            ->willReturnCallback(function (IntradayTradingSession $session, $injected, $heartbeat) use (&$blockedPast210s, &$expiryExtended, $initKey, $initDbKey) {
-                $this->assertNotNull($heartbeat, 'InitializeIntradaySessionJob must pass a renewable heartbeat.');
-                $initialExpiry = (int) DB::table('cache_locks')->where('key', $initDbKey)->value('expiration');
+            ->method('syncSymbolsForSession')
+            ->willReturnCallback(function (IntradayTradingSession $session, array $symbols, $injected, $heartbeat) use (&$blockedPast260s, &$expiryExtended, $chunkKey, $chunkDbKey) {
+                $this->assertNotNull($heartbeat, 'SyncPreviousDayLevelsChunkJob must pass a renewable heartbeat.');
+                $initialExpiry = (int) DB::table('cache_locks')->where('key', $chunkDbKey)->value('expiration');
 
-                // Advance +150s -> renew (+360s from base), then +150s (+300s > original 210s expiry!) -> renew again
-                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(150));
+                // Advance +180s -> renew, then +120s (+300s > original 260s expiry!) -> renew again
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(180));
                 $heartbeat();
-                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(150));
+                Carbon::setTestNow(Carbon::now('Asia/Kolkata')->addSeconds(120));
                 $heartbeat();
 
-                $renewedExpiry = (int) DB::table('cache_locks')->where('key', $initDbKey)->value('expiration');
+                $renewedExpiry = (int) DB::table('cache_locks')->where('key', $chunkDbKey)->value('expiration');
                 $expiryExtended = $renewedExpiry > $initialExpiry && $renewedExpiry > Carbon::now()->getTimestamp();
 
                 // Second acquisition attempt at +300s must still be blocked
-                $probe = Cache::store('database')->lock($initKey, 210);
-                $blockedPast210s = !$probe->get();
-                if (!$blockedPast210s) {
+                $probe = Cache::store('database')->lock($chunkKey, 260);
+                $blockedPast260s = !$probe->get();
+                if (!$blockedPast260s) {
                     $probe->release();
                 }
 
                 $this->seedCompletePreviousDayLevels($this->tradingDate, $session);
-                return ['total' => 7, 'stored' => 7, 'missing' => [], 'errors' => []];
+                return [
+                    'completed' => true,
+                    'stop_reason' => null,
+                    'cooldown_remaining_seconds' => 0.0,
+                    'total' => 7,
+                    'stored' => 7,
+                    'skipped_existing' => 0,
+                    'missing' => [],
+                    'errors' => [],
+                ];
             });
         $this->app->instance(PreviousTradingDayLevelService::class, $levelMock);
 
@@ -1665,8 +1674,12 @@ class IntradayQueueReliabilityTest extends TestCase
         DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
         app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 180));
 
+        // Drain the queued chunk job
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+
         $this->assertTrue($expiryExtended);
-        $this->assertTrue($blockedPast210s);
+        $this->assertTrue($blockedPast260s);
         $this->assertEquals(0, DB::table('jobs')->count());
         $this->assertEquals(0, DB::table('failed_jobs')->count());
 

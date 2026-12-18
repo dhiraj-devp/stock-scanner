@@ -104,6 +104,11 @@ class IntradayRecover extends Command
             }
 
             try {
+                if (IntradaySessionManager::hasActiveInitializationBatch($date)) {
+                    $this->error("Recovery blocked: chunked initialization batch is currently active for {$date}. Please retry once it completes.");
+                    return self::FAILURE;
+                }
+
                 $initHeartbeat = fn () => $guardAndRenew($recoverLease, $initLease);
                 $session = $sessionManager->initializeSession($date, null, $initHeartbeat);
             } finally {

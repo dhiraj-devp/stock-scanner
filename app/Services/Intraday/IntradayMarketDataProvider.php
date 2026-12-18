@@ -11,6 +11,9 @@ class IntradayMarketDataProvider
 {
     protected GrowwMarketDataProvider $growwProvider;
 
+    /** @var array<string, string> */
+    protected array $preloadedGrowwSymbols = [];
+
     public function __construct(?GrowwMarketDataProvider $growwProvider = null)
     {
         $this->growwProvider = $growwProvider ?? app(GrowwMarketDataProvider::class);
@@ -21,12 +24,55 @@ class IntradayMarketDataProvider
         return $this->growwProvider->checkTokenStatus();
     }
 
+    public function getMaxSingleRequestBlockingSeconds(): float
+    {
+        return $this->growwProvider->getMaxSingleRequestBlockingSeconds();
+    }
+
+    public function getCooldownRemainingSeconds(): float
+    {
+        return $this->growwProvider->getRateLimiter()->getCooldownRemainingSeconds();
+    }
+
+    /**
+     * Preload Groww symbol mappings in a single query to avoid N+1 MarketInstrument lookups.
+     *
+     * @param array<int, string> $tradingSymbols
+     */
+    public function preloadGrowwSymbols(array $tradingSymbols, string $segment = 'CASH', string $exchange = 'NSE'): void
+    {
+        $clean = array_values(array_unique(array_filter(array_map(
+            fn ($s) => strtoupper(trim((string) $s)),
+            $tradingSymbols
+        ))));
+
+        if (empty($clean)) {
+            return;
+        }
+
+        $mapped = MarketInstrument::where('exchange', $exchange)
+            ->where('segment', $segment)
+            ->whereIn('trading_symbol', $clean)
+            ->pluck('groww_symbol', 'trading_symbol');
+
+        foreach ($clean as $sym) {
+            $cacheKey = "{$exchange}|{$segment}|{$sym}";
+            $raw = $mapped->get($sym);
+            $this->preloadedGrowwSymbols[$cacheKey] = (!empty($raw)) ? trim((string) $raw) : "{$exchange}-{$sym}";
+        }
+    }
+
     /**
      * Resolve Groww's historical API groww_symbol (e.g., NSE-RELIANCE).
      */
     public function resolveGrowwSymbol(string $tradingSymbol, string $segment = 'CASH', string $exchange = 'NSE'): string
     {
         $cleanSymbol = strtoupper(trim($tradingSymbol));
+        $cacheKey = "{$exchange}|{$segment}|{$cleanSymbol}";
+
+        if (isset($this->preloadedGrowwSymbols[$cacheKey])) {
+            return $this->preloadedGrowwSymbols[$cacheKey];
+        }
 
         $instrument = MarketInstrument::where('exchange', $exchange)
             ->where('segment', $segment)

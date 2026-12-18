@@ -29,7 +29,7 @@ class PreviousTradingDayLevelService
      * Fetch and persist previous actual NSE trading day High and Low for all F&O constituents.
      *
      * @param array<string, array>|null $injectedDailyCandles Optional keyed daily candles for testing
-     * @return array{total: int, stored: int, missing: array<int, string>, errors: array<string, string>}
+     * @return array{completed: bool, stop_reason: ?string, cooldown_remaining_seconds: float, total: int, stored: int, skipped_existing: int, missing: array<int, string>, errors: array<string, string>}
      */
     public function syncForSession(
         IntradayTradingSession $session,
@@ -39,29 +39,173 @@ class PreviousTradingDayLevelService
         if ($heartbeat !== null) {
             $heartbeat();
         }
+
+        $symbols = $this->universeManager->getFnoConstituents()
+            ->pluck('symbol')
+            ->map(fn ($s) => strtoupper(trim((string) $s)))
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        return $this->syncSymbolsForSession($session, $symbols, $injectedDailyCandles, $heartbeat);
+    }
+
+    /**
+     * Fetch and persist previous actual NSE trading day High and Low for a bounded list of symbols.
+     * Enforces optional soft time budget, hard-timeout safety margin against Groww's worst-case
+     * single-request duration, and shared 429 cooldown avoidance before each Groww request.
+     *
+     * @param array<int, string> $symbols
+     * @param array<string, array>|null $injectedDailyCandles
+     * @return array{completed: bool, stop_reason: ?string, cooldown_remaining_seconds: float, total: int, stored: int, skipped_existing: int, missing: array<int, string>, errors: array<string, string>}
+     */
+    public function syncSymbolsForSession(
+        IntradayTradingSession $session,
+        array $symbols,
+        ?array $injectedDailyCandles = null,
+        ?callable $heartbeat = null,
+        ?float $softBudgetSeconds = null,
+        ?float $hardTimeoutSeconds = null,
+        float $safetyMarginSeconds = 15.0,
+        ?callable $clockSeconds = null,
+        ?float $startedAtSeconds = null
+    ): array {
+        if ($heartbeat !== null) {
+            $heartbeat();
+        }
+
+        $nowFn = $clockSeconds ?? static fn (): float => microtime(true);
+        $startedAt = $startedAtSeconds ?? (float) $nowFn();
+
         $tradingDate = Carbon::parse($session->trading_date, 'Asia/Kolkata')->toDateString();
-        $constituents = $this->universeManager->getFnoConstituents();
+        $targetSymbols = array_values(array_unique(array_filter(array_map(
+            fn ($s) => strtoupper(trim((string) $s)),
+            $symbols
+        ))));
+
+        $existingSymbols = IntradayPreviousDayLevel::where('trading_date', $tradingDate)
+            ->pluck('symbol')
+            ->mapWithKeys(fn ($s) => [strtoupper(trim((string) $s)) => true])
+            ->all();
+
+        $pendingSymbols = array_values(array_filter(
+            $targetSymbols,
+            fn (string $sym) => !isset($existingSymbols[$sym])
+        ));
+
+        if (empty($pendingSymbols)) {
+            return [
+                'completed' => true,
+                'stop_reason' => null,
+                'cooldown_remaining_seconds' => 0.0,
+                'total' => count($targetSymbols),
+                'stored' => 0,
+                'skipped_existing' => count($targetSymbols),
+                'missing' => [],
+                'errors' => [],
+            ];
+        }
+
+        $maxSingleBlocking = null;
+        if ($hardTimeoutSeconds !== null) {
+            $maxSingleBlocking = $this->provider->getMaxSingleRequestBlockingSeconds();
+            if (!is_finite($maxSingleBlocking) || $maxSingleBlocking <= 0.0) {
+                throw new IncompleteInitializationException(
+                    "Unable to verify Groww provider maximum single-request blocking duration for {$tradingDate}."
+                );
+            }
+
+            if ($hardTimeoutSeconds < ($maxSingleBlocking + $safetyMarginSeconds)) {
+                throw new IncompleteInitializationException(
+                    sprintf(
+                        'Chunk hard timeout (%ss) is below Groww worst-case request blocking (%ss) + safety margin (%ss).',
+                        (string) $hardTimeoutSeconds,
+                        (string) $maxSingleBlocking,
+                        (string) $safetyMarginSeconds
+                    )
+                );
+            }
+        }
 
         $lookbackStart = Carbon::parse($tradingDate, 'Asia/Kolkata')->subDays(14)->setTime(9, 0, 0);
         $lookbackEnd = Carbon::parse($tradingDate, 'Asia/Kolkata')->subDay()->setTime(23, 59, 59);
 
-        $existingSymbols = IntradayPreviousDayLevel::where('trading_date', $tradingDate)
-            ->pluck('symbol')
-            ->flip()
+        $constituentsBySymbol = $this->universeManager->getFnoConstituents()
+            ->keyBy(fn ($c) => strtoupper(trim((string) $c->symbol)));
+
+        if ($injectedDailyCandles === null) {
+            $this->provider->preloadGrowwSymbols($pendingSymbols, 'CASH', 'NSE');
+        }
+
+        $holidaySet = MarketHoliday::where('is_trading_holiday', true)
+            ->whereBetween('holiday_date', [$lookbackStart->toDateString(), $tradingDate])
+            ->pluck('holiday_date')
+            ->mapWithKeys(fn ($d) => [Carbon::parse($d, 'Asia/Kolkata')->toDateString() => true])
             ->all();
 
         $stored = 0;
+        $skippedExisting = 0;
         $missing = [];
         $errors = [];
+        $budgetMode = ($softBudgetSeconds !== null || $hardTimeoutSeconds !== null);
 
-        foreach ($constituents as $constituent) {
+        foreach ($targetSymbols as $symbol) {
             if ($heartbeat !== null) {
                 $heartbeat();
             }
 
-            $symbol = strtoupper(trim((string) $constituent->symbol));
-            if ($symbol === '' || isset($existingSymbols[$symbol])) {
+            if (isset($existingSymbols[$symbol])) {
+                $skippedExisting++;
                 continue;
+            }
+
+            $elapsed = max(0.0, (float) $nowFn() - $startedAt);
+
+            if ($softBudgetSeconds !== null && $elapsed >= $softBudgetSeconds) {
+                return [
+                    'completed' => false,
+                    'stop_reason' => 'SOFT_BUDGET_EXCEEDED',
+                    'cooldown_remaining_seconds' => 0.0,
+                    'total' => count($targetSymbols),
+                    'stored' => $stored,
+                    'skipped_existing' => $skippedExisting,
+                    'missing' => $missing,
+                    'errors' => $errors,
+                ];
+            }
+
+            if ($hardTimeoutSeconds !== null && ($hardTimeoutSeconds - $elapsed) < ($maxSingleBlocking + $safetyMarginSeconds)) {
+                return [
+                    'completed' => false,
+                    'stop_reason' => 'INSUFFICIENT_TIME_MARGIN',
+                    'cooldown_remaining_seconds' => 0.0,
+                    'total' => count($targetSymbols),
+                    'stored' => $stored,
+                    'skipped_existing' => $skippedExisting,
+                    'missing' => $missing,
+                    'errors' => $errors,
+                ];
+            }
+
+            if ($injectedDailyCandles === null && $budgetMode) {
+                $cooldownRem = $this->provider->getCooldownRemainingSeconds();
+                if (
+                    $cooldownRem > 12.0
+                    || ($cooldownRem > 0.0 && $softBudgetSeconds !== null && ($elapsed + $cooldownRem) >= $softBudgetSeconds)
+                    || ($cooldownRem > 0.0 && $hardTimeoutSeconds !== null && ($hardTimeoutSeconds - $elapsed - $cooldownRem) < ($maxSingleBlocking + $safetyMarginSeconds))
+                ) {
+                    return [
+                        'completed' => false,
+                        'stop_reason' => 'RATE_LIMITED',
+                        'cooldown_remaining_seconds' => $cooldownRem,
+                        'total' => count($targetSymbols),
+                        'stored' => $stored,
+                        'skipped_existing' => $skippedExisting,
+                        'missing' => $missing,
+                        'errors' => $errors,
+                    ];
+                }
             }
 
             if ($injectedDailyCandles !== null) {
@@ -81,6 +225,21 @@ class PreviousTradingDayLevelService
                     $heartbeat();
                 }
                 if (!$res['success']) {
+                    if ($budgetMode && ($res['status'] ?? '') === 'RATE_LIMITED') {
+                        $cooldownRem = max(1.0, $this->provider->getCooldownRemainingSeconds());
+
+                        return [
+                            'completed' => false,
+                            'stop_reason' => 'RATE_LIMITED',
+                            'cooldown_remaining_seconds' => $cooldownRem,
+                            'total' => count($targetSymbols),
+                            'stored' => $stored,
+                            'skipped_existing' => $skippedExisting,
+                            'missing' => $missing,
+                            'errors' => $errors,
+                        ];
+                    }
+
                     $errors[$symbol] = $res['message'];
                     $missing[] = $symbol;
                     continue;
@@ -88,11 +247,13 @@ class PreviousTradingDayLevelService
                 $candles = $res['candles'];
             }
 
-            $previousCandle = $this->selectPreviousTradingDayCandle($candles, $tradingDate);
+            $previousCandle = $this->selectPreviousTradingDayCandle($candles, $tradingDate, $holidaySet);
             if ($previousCandle === null) {
                 $missing[] = $symbol;
                 continue;
             }
+
+            $constituent = $constituentsBySymbol->get($symbol);
 
             IntradayPreviousDayLevel::updateOrCreate(
                 [
@@ -101,7 +262,7 @@ class PreviousTradingDayLevelService
                 ],
                 [
                     'intraday_session_id' => $session->id,
-                    'stock_id' => $constituent->stock_id,
+                    'stock_id' => $constituent?->stock_id,
                     'previous_trading_date' => $previousCandle['candle_start_at']->toDateString(),
                     'previous_high' => $previousCandle['high'],
                     'previous_low' => $previousCandle['low'],
@@ -110,6 +271,7 @@ class PreviousTradingDayLevelService
                 ]
             );
 
+            $existingSymbols[$symbol] = true;
             $stored++;
         }
 
@@ -121,8 +283,12 @@ class PreviousTradingDayLevelService
         }
 
         return [
-            'total' => $constituents->count(),
+            'completed' => true,
+            'stop_reason' => null,
+            'cooldown_remaining_seconds' => 0.0,
+            'total' => count($targetSymbols),
             'stored' => $stored,
+            'skipped_existing' => $skippedExisting,
             'missing' => $missing,
             'errors' => $errors,
         ];
@@ -130,8 +296,10 @@ class PreviousTradingDayLevelService
 
     /**
      * Select the latest valid NSE daily candle strictly before trading_date (excluding weekends & holidays).
+     *
+     * @param array<string, mixed>|null $holidaySet Preloaded YYYY-MM-DD => true holiday lookup map
      */
-    protected function selectPreviousTradingDayCandle(array $candles, string $tradingDate): ?array
+    protected function selectPreviousTradingDayCandle(array $candles, string $tradingDate, ?array $holidaySet = null): ?array
     {
         $eligible = [];
 
@@ -143,7 +311,11 @@ class PreviousTradingDayLevelService
                 continue;
             }
 
-            if ($candleDate->isWeekend() || MarketHoliday::isHoliday($candleDateStr)) {
+            $isHoliday = $holidaySet !== null
+                ? isset($holidaySet[$candleDateStr])
+                : MarketHoliday::isHoliday($candleDateStr);
+
+            if ($candleDate->isWeekend() || $isHoliday) {
                 continue;
             }
 

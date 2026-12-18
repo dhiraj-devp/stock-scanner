@@ -39,6 +39,11 @@ class IntradayInitSession extends Command
         }
 
         try {
+            if (IntradaySessionManager::hasActiveInitializationBatch($date)) {
+                $this->error("Initialization blocked: chunked initialization batch is currently active for {$date}. Please retry once it completes.");
+                return self::FAILURE;
+            }
+
             $initHeartbeat = fn () => $initLease->renewOrFail();
             $session = $sessionManager->initializeSession($date, null, $initHeartbeat);
 
