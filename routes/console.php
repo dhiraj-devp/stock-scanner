@@ -3,6 +3,7 @@
 use App\Jobs\Intraday\FinalizeIntradaySessionJob;
 use App\Jobs\Intraday\InitializeIntradaySessionJob;
 use App\Jobs\Intraday\ProcessIntradayCandlesAndStrategiesJob;
+use App\Jobs\Intraday\RefreshGrowwTokenJob;
 use App\Jobs\Intraday\RunScheduledStockScanJob;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
@@ -16,6 +17,7 @@ Artisan::command('inspire', function () {
 |--------------------------------------------------------------------------
 | StockScanner Automated Intraday & Stock-Selection Schedule (Asia/Kolkata)
 |--------------------------------------------------------------------------
+| - 09:05: Proactively renew Groww daily Bearer access token (post-06:00 IST expiry)
 | - 09:15: Initialize intraday session & sync previous trading day High/Low
 | - 09:20: Scheduled Stock-Selection Scan #1 + 09:15-09:20 candle & Strategy 1/2
 | - 09:25: Scheduled Stock-Selection Scan #2 + 09:20-09:25 candle & Strategy 1 final + Strategy 2
@@ -23,6 +25,13 @@ Artisan::command('inspire', function () {
 | - 09:35-10:55: Every 5 minutes process Strategy 2 & Strategy 3 + match against 09:30 snapshot
 | - 11:00: Finalize session, process 10:55-11:00 candle, stop new signals
 */
+
+Schedule::call(fn () => RefreshGrowwTokenJob::dispatch())
+    ->weekdays()
+    ->dailyAt('09:05')
+    ->timezone('Asia/Kolkata')
+    ->name('groww-refresh-token-0905')
+    ->withoutOverlapping();
 
 Schedule::call(fn () => InitializeIntradaySessionJob::dispatch())
     ->weekdays()

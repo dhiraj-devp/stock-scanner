@@ -497,4 +497,40 @@ class IntradayMatchingAndSchedulingTest extends TestCase
             }
         }
     }
+
+    public function test_scheduler_registers_proactive_0905_token_refresh_and_preserves_existing_schedules(): void
+    {
+        $schedule = app(Schedule::class);
+        $events = collect($schedule->events())->map(fn ($e) => [
+            'description' => $e->description,
+            'expression' => $e->expression,
+            'timezone' => $e->timezone,
+        ]);
+
+        $refreshEvent = $events->firstWhere('description', 'groww-refresh-token-0905');
+        $this->assertNotNull($refreshEvent);
+        $this->assertSame('5 9 * * 1-5', $refreshEvent['expression']);
+        $this->assertSame('Asia/Kolkata', $refreshEvent['timezone']);
+
+        // Confirm all 10 existing intraday and stock-selection schedules remain untouched
+        $expectedExisting = [
+            'intraday-init-session-0915' => '15 9 * * 1-5',
+            'stock-selection-scan-0920' => '20 9 * * 1-5',
+            'intraday-candles-strategies-0920' => '20 9 * * 1-5',
+            'stock-selection-scan-0925' => '25 9 * * 1-5',
+            'intraday-candles-strategies-0925' => '25 9 * * 1-5',
+            'stock-selection-scan-0930' => '30 9 * * 1-5',
+            'intraday-candles-strategies-0930' => '30 9 * * 1-5',
+            'intraday-candles-strategies-0935-0955' => '35,40,45,50,55 9 * * 1-5',
+            'intraday-candles-strategies-1000-1055' => '0,5,10,15,20,25,30,35,40,45,50,55 10 * * 1-5',
+            'intraday-finalize-session-1100' => '0 11 * * 1-5',
+        ];
+
+        foreach ($expectedExisting as $name => $cron) {
+            $match = $events->firstWhere('description', $name);
+            $this->assertNotNull($match, "Missing expected schedule event: {$name}");
+            $this->assertSame($cron, $match['expression']);
+            $this->assertSame('Asia/Kolkata', $match['timezone']);
+        }
+    }
 }

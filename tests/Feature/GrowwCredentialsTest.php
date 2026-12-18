@@ -229,4 +229,246 @@ class GrowwCredentialsTest extends TestCase
         $this->assertStringNotContainsString('Array to string conversion', $lastError);
         $this->assertStringContainsString('Session approval required', $lastError);
     }
+
+    public function test_totp_first_request_format_and_no_approval_fallback_on_failure(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-18 09:05:00', 'Asia/Kolkata'));
+
+        try {
+            $mode = 'ok';
+            $capturedRequests = [];
+            $failurePayloads = [];
+
+            Http::fake(function ($request) use (&$mode, &$capturedRequests, &$failurePayloads) {
+                if ($mode === 'fail') {
+                    $failurePayloads[] = $request->data();
+                    return Http::response(['message' => 'Invalid TOTP or key'], 401);
+                }
+
+                $capturedRequests[] = [
+                    'url' => $request->url(),
+                    'auth' => $request->header('Authorization')[0] ?? null,
+                    'data' => $request->data(),
+                ];
+
+                return Http::response(['token' => 'fresh_totp_bearer_999'], 200);
+            });
+
+            // 1. Valid Base32 secret sends key_type=totp on the FIRST and ONLY request
+            GrowwMarketDataProvider::saveCredentials(null, 'totp_api_key_abc', 'JBSWY3DPEHPK3PXP');
+            $provider = new GrowwMarketDataProvider();
+            $res = $provider->generateAccessTokenFromCredentials();
+
+            $this->assertTrue($res['success']);
+            $this->assertCount(1, $capturedRequests);
+            $this->assertSame('Bearer totp_api_key_abc', $capturedRequests[0]['auth']);
+            $this->assertSame('totp', $capturedRequests[0]['data']['key_type'] ?? null);
+            $this->assertMatchesRegularExpression('/^\d{6}$/', (string) ($capturedRequests[0]['data']['totp'] ?? ''));
+
+            // 2. When TOTP fails (401), DO NOT attempt Approval authentication fallback and preserve credentials
+            $mode = 'fail';
+            $failProvider = new GrowwMarketDataProvider(null);
+            $failProvider->setAccessToken('');
+            $failRes = $failProvider->generateAccessTokenFromCredentials();
+
+            $this->assertFalse($failRes['success']);
+            $this->assertSame('AUTH_REQUIRED', $failRes['status']);
+            $this->assertCount(1, $failurePayloads, 'Must never fall back to Approval after a TOTP credential fails.');
+            $this->assertSame('totp', $failurePayloads[0]['key_type'] ?? null);
+            $this->assertSame('totp_api_key_abc', ScanSetting::getEncrypted('groww_api_key'));
+            $this->assertSame('JBSWY3DPEHPK3PXP', ScanSetting::getEncrypted('groww_api_secret'));
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_approval_authentication_preserved_for_non_totp_credentials(): void
+    {
+        $captured = [];
+        Http::fake(function ($request) use (&$captured) {
+            $captured[] = $request->data();
+            return Http::response(['token' => 'approval_flow_token_111'], 200);
+        });
+
+        GrowwMarketDataProvider::saveCredentials(null, 'approval_api_key', 'explicit_approval_secret_xyz');
+        $res = (new GrowwMarketDataProvider())->generateAccessTokenFromCredentials();
+
+        $this->assertTrue($res['success']);
+        $this->assertCount(1, $captured);
+        $this->assertSame('approval', $captured[0]['key_type'] ?? null);
+        $this->assertArrayHasKey('checksum', $captured[0]);
+        $this->assertArrayHasKey('timestamp', $captured[0]);
+        $this->assertSame('approval_flow_token_111', ScanSetting::getEncrypted('groww_access_token'));
+    }
+
+    public function test_concurrent_token_refresh_lock_recheck_and_timeout_fail_closed(): void
+    {
+        config(['cache.default' => 'database']);
+        $nowIst = Carbon::parse('2026-12-18 09:05:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+
+        try {
+            GrowwMarketDataProvider::saveCredentials('old_expired_token', 'stored_key_123', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-17 09:00:00');
+
+            // 1. Peer holds groww_token_refresh_lock, finishes renewal mid-wait, and releases lock:
+            // Second worker acquires lock, rechecks DB, adopts new token with ZERO HTTP calls.
+            $peerLock = \Illuminate\Support\Facades\Cache::store('database')->lock('groww_token_refresh_lock', 30);
+            $this->assertTrue($peerLock->get());
+
+            Http::fake();
+            $clock = 1766028900.0;
+            $providerA = new class($clock, $peerLock, $nowIst) extends GrowwMarketDataProvider {
+                private float $clk;
+                private mixed $peerLock;
+                private Carbon $nowIst;
+                private int $sleeps = 0;
+
+                public function __construct(float &$clk, mixed $peerLock, Carbon $nowIst)
+                {
+                    $this->clk = &$clk;
+                    $this->peerLock = $peerLock;
+                    $this->nowIst = $nowIst;
+                    parent::__construct();
+                }
+
+                protected function currentClockTimestamp(): float
+                {
+                    return $this->clk;
+                }
+
+                protected function sleepSeconds(float $seconds, ?callable $heartbeat = null): void
+                {
+                    $this->sleeps++;
+                    $this->clk += $seconds;
+                    if ($this->sleeps === 2) {
+                        GrowwMarketDataProvider::saveCredentials('peer_fresh_token_abc', 'stored_key_123', 'JBSWY3DPEHPK3PXP');
+                        ScanSetting::set('groww_last_token_update', $this->nowIst->toDateTimeString());
+                        $this->peerLock->release();
+                    }
+                }
+            };
+
+            $status = $providerA->checkTokenStatus();
+            $this->assertTrue($status['valid']);
+            $this->assertSame('VALID', $status['status']);
+            $this->assertSame('peer_fresh_token_abc', $providerA->getAccessToken());
+            Http::assertNothingSent();
+
+            // 2. Lock timeout while token remains expired MUST fail closed (never mark expired token valid)
+            GrowwMarketDataProvider::saveCredentials('still_expired_token', 'stored_key_123', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-17 09:00:00');
+            $stuckLock = \Illuminate\Support\Facades\Cache::store('database')->lock('groww_token_refresh_lock', 30);
+            $this->assertTrue($stuckLock->get());
+
+            $clock2 = 1766028900.0;
+            $providerB = new class($clock2) extends GrowwMarketDataProvider {
+                private float $clk;
+
+                public function __construct(float &$clk)
+                {
+                    $this->clk = &$clk;
+                    parent::__construct();
+                }
+
+                protected function currentClockTimestamp(): float
+                {
+                    return $this->clk;
+                }
+
+                protected function sleepSeconds(float $seconds, ?callable $heartbeat = null): void
+                {
+                    $this->clk += 20.0; // Exceed 15s wait deadline immediately
+                }
+            };
+
+            $timeoutStatus = $providerB->checkTokenStatus();
+            $this->assertFalse($timeoutStatus['valid']);
+            $this->assertSame('AUTH_REQUIRED', $timeoutStatus['status']);
+            $this->assertTrue($timeoutStatus['retryable'] ?? false);
+            Http::assertNothingSent();
+            $stuckLock->release();
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_refresh_groww_token_job_lifecycle_retries_and_safe_scan_blocking(): void
+    {
+        config(['queue.default' => 'database', 'cache.default' => 'database']);
+        $nowIst = Carbon::parse('2026-12-18 09:05:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+        \Database\Seeders\ScanSettingSeeder::class;
+        $this->seed(\Database\Seeders\ScanSettingSeeder::class);
+
+        try {
+            $totpUsed = null;
+            $mode = 'transient_503_then_200';
+            $attempt = 0;
+
+            Http::fake(function ($request) use (&$mode, &$attempt, &$totpUsed) {
+                $attempt++;
+                $totpUsed = (string) ($request->data()['totp'] ?? '');
+
+                if ($mode === 'transient_503_then_200' && $attempt === 1) {
+                    return Http::response(['message' => 'Service temporarily unavailable'], 503);
+                }
+
+                if ($mode === 'auth_rejected') {
+                    return Http::response(['message' => "Invalid TOTP {$totpUsed} for secret"], 401);
+                }
+
+                return Http::response(['token' => 'job_refreshed_token_555'], 200);
+            });
+
+            GrowwMarketDataProvider::saveCredentials('expired_token_old', 'my_key_secret_99', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-17 09:05:00');
+
+            // 1. Transient 503 retries cleanly on intraday queue and succeeds on attempt 2
+            dispatch(new \App\Jobs\Intraday\RefreshGrowwTokenJob('2026-12-18'));
+            $queuedRow = \Illuminate\Support\Facades\DB::table('jobs')->first();
+            $this->assertNotNull($queuedRow);
+            $this->assertSame('intraday', $queuedRow->queue);
+
+            \Illuminate\Support\Facades\DB::table('jobs')->update(['available_at' => Carbon::now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new \Illuminate\Queue\WorkerOptions(maxTries: 3, timeout: 60));
+            $this->assertSame(1, \Illuminate\Support\Facades\DB::table('jobs')->count(), 'Transient 503 must schedule retry.');
+
+            \Illuminate\Support\Facades\DB::table('jobs')->update(['available_at' => Carbon::now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new \Illuminate\Queue\WorkerOptions(maxTries: 3, timeout: 60));
+            $this->assertSame(0, \Illuminate\Support\Facades\DB::table('jobs')->count());
+            $this->assertSame(0, \Illuminate\Support\Facades\DB::table('failed_jobs')->count());
+            $this->assertSame('job_refreshed_token_555', ScanSetting::getEncrypted('groww_access_token'));
+
+            // 2. Already-valid post-06:00 IST token performs ZERO HTTP calls (no-op)
+            $callsBeforeNoop = $attempt;
+            (new \App\Jobs\Intraday\RefreshGrowwTokenJob('2026-12-18'))->handle(
+                new GrowwMarketDataProvider(),
+                app(\App\Services\StockScanner\ScannerLogger::class)
+            );
+            $this->assertSame($callsBeforeNoop, $attempt);
+
+            // 3. Permanent auth rejection preserves credentials, redacts secrets/TOTP, marks AUTH_REQUIRED, and blocks scans safely
+            $mode = 'auth_rejected';
+            GrowwMarketDataProvider::saveCredentials('expired_token_old', 'my_key_secret_99', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-17 09:05:00');
+
+            (new \App\Jobs\Intraday\RefreshGrowwTokenJob('2026-12-18'))->handle(
+                new GrowwMarketDataProvider(),
+                app(\App\Services\StockScanner\ScannerLogger::class)
+            );
+
+            $this->assertSame('AUTH_REQUIRED', ScanSetting::get('groww_last_connection_status'));
+            $this->assertSame('my_key_secret_99', ScanSetting::getEncrypted('groww_api_key'));
+            $this->assertSame('JBSWY3DPEHPK3PXP', ScanSetting::getEncrypted('groww_api_secret'));
+            $this->assertStringNotContainsString($totpUsed, (string) ScanSetting::get('groww_last_api_error'));
+
+            // Downstream StockScanOrchestrator safely blocks with INVALID direction when renewal fails
+            $scan = app(\App\Services\StockScanner\StockScanOrchestrator::class)->execute('cron');
+            $this->assertSame('blocked', $scan->scan_status);
+            $this->assertSame('INVALID', $scan->market_direction);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
 }

@@ -10,6 +10,7 @@ use App\Services\StockScanner\ScannerLogger;
 use Carbon\Carbon;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -654,8 +655,79 @@ class GrowwMarketDataProvider
     }
 
     /**
+     * Determine whether $secret is a valid Base32 RFC 4648 TOTP secret (at least 16 Base32 chars).
+     */
+    protected function isValidBase32TotpSecret(string $secret): bool
+    {
+        $normalized = strtoupper(str_replace([' ', '-', '='], '', trim($secret)));
+
+        return $normalized !== ''
+            && strlen($normalized) >= 16
+            && preg_match('/^[A-Z2-7]+$/', $normalized) === 1
+            && strlen(TotpHelper::generate($normalized)) === 6;
+    }
+
+    protected function currentDailyExpiryCutoffIst(?Carbon $nowIst = null): Carbon
+    {
+        $now = ($nowIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
+        $today6Am = Carbon::today('Asia/Kolkata')->setTime(6, 0, 0);
+
+        return $now->gte($today6Am) ? $today6Am : $today6Am->copy()->subDay();
+    }
+
+    protected function isTokenTimestampWithinDailyWindow(?string $lastUpdateStr, ?Carbon $nowIst = null): bool
+    {
+        if (empty($lastUpdateStr)) {
+            return false;
+        }
+
+        try {
+            $updatedAt = Carbon::parse($lastUpdateStr, 'Asia/Kolkata');
+        } catch (Throwable) {
+            return false;
+        }
+
+        return $updatedAt->gte($this->currentDailyExpiryCutoffIst($nowIst));
+    }
+
+    /**
+     * Acquire the shared Groww token-refresh lock cleanly with bounded waiting and optional heartbeat slices.
+     * Returns ['acquired' => bool, 'lock' => \Illuminate\Contracts\Cache\Lock].
+     *
+     * @return array{acquired: bool, lock: mixed}
+     */
+    protected function acquireTokenRefreshLock(?callable $heartbeat = null, float $waitSeconds = 15.0): array
+    {
+        $lock = Cache::lock('groww_token_refresh_lock', 30);
+        $acquired = false;
+
+        try {
+            $acquired = (bool) $lock->get();
+            if (!$acquired && $waitSeconds > 0.0) {
+                $deadline = $this->currentClockTimestamp() + $waitSeconds;
+                while (!$acquired && $this->currentClockTimestamp() < $deadline) {
+                    if ($heartbeat !== null) {
+                        $heartbeat();
+                    }
+                    $slice = min(0.25, max(0.01, $deadline - $this->currentClockTimestamp()));
+                    $this->sleepSeconds($slice, $heartbeat);
+                    $acquired = (bool) $lock->get();
+                }
+            }
+        } catch (RecoveryLockException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            Log::warning('[GrowwProvider] Token refresh lock inspection failed: ' . $this->redactErrorMessage($e->getMessage()));
+            return ['acquired' => false, 'lock' => null];
+        }
+
+        return ['acquired' => $acquired, 'lock' => $lock];
+    }
+
+    /**
      * Programmatically generate and encrypt a daily Groww Bearer access token
-     * using the official Groww API Key and API Secret / TOTP token.
+     * using Groww TOTP authentication (preferred when Base32 TOTP secret is configured)
+     * or Approval authentication for explicit approval secrets.
      */
     public function generateAccessTokenFromCredentials(
         ?string $apiKey = null,
@@ -669,47 +741,53 @@ class GrowwMarketDataProvider
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'retryable' => false,
                 'message' => 'Groww API Key and Secret Token are required to generate an access token.',
             ];
         }
 
-        $key = trim($key);
-        $secret = trim($secret);
-
-        // Derive 6-digit TOTP code if secret is Base32, or use secret directly if 6 digits
-        $totp = null;
-        if (preg_match('/^\d{6}$/', $secret)) {
-            $totp = $secret;
-        } else {
-            $totp = TotpHelper::generate($secret);
+        $lockState = $this->acquireTokenRefreshLock($heartbeat, 15.0);
+        if (!$lockState['acquired']) {
+            return [
+                'success' => false,
+                'status' => 'AUTH_REQUIRED',
+                'retryable' => true,
+                'message' => 'Groww token refresh lock busy; timed out waiting to acquire token generation lock.',
+            ];
         }
 
+        try {
+            return $this->executeTokenExchange(trim($key), trim($secret), $heartbeat);
+        } finally {
+            if ($lockState['lock'] !== null) {
+                try {
+                    $lockState['lock']->release();
+                } catch (Throwable) {
+                    // Best-effort cleanup
+                }
+            }
+        }
+    }
+
+    /**
+     * Execute the authenticated /v1/token/api/access token exchange while caller holds groww_token_refresh_lock.
+     */
+    protected function executeTokenExchange(
+        string $key,
+        string $secret,
+        ?callable $heartbeat = null
+    ): array {
+        $isStaticOtp = preg_match('/^\d{6}$/', $secret) === 1;
+        $isBase32Totp = !$isStaticOtp && $this->isValidBase32TotpSecret($secret);
+        $isTotpFlow = $isStaticOtp || $isBase32Totp;
+        $totp = $isStaticOtp ? $secret : ($isBase32Totp ? TotpHelper::generate($secret) : null);
+
         $endpoint = '/v1/token/api/access';
-        $timestamp = (string) time();
-        $checksum = hash('sha256', $secret . $timestamp);
 
         try {
-            // Attempt 1: Official Groww Approval Flow (with Authorization: Bearer <API_KEY>)
-            $response = Http::baseUrl($this->baseUrl)
-                ->timeout($this->timeout)
-                ->withHeaders([
-                    'Authorization' => 'Bearer ' . $key,
-                    'Content-Type' => 'application/json',
-                    'Accept' => 'application/json',
-                    'X-API-VERSION' => '1.0',
-                ])
-                ->post($endpoint, [
-                    'key_type' => 'approval',
-                    'checksum' => $checksum,
-                    'timestamp' => $timestamp,
-                ]);
-            if ($heartbeat !== null) {
-                $heartbeat();
-            }
-
-            // Attempt 2: Official Groww TOTP Flow (with Authorization: Bearer <API_KEY>)
-            if (!$response->successful() && !empty($totp)) {
-                $totpResponse = Http::baseUrl($this->baseUrl)
+            if ($isTotpFlow && !empty($totp)) {
+                // TOTP Flow ONLY: never fall back to Approval authentication if a valid TOTP credential fails
+                $response = Http::baseUrl($this->baseUrl)
                     ->timeout($this->timeout)
                     ->withHeaders([
                         'Authorization' => 'Bearer ' . $key,
@@ -724,27 +802,26 @@ class GrowwMarketDataProvider
                 if ($heartbeat !== null) {
                     $heartbeat();
                 }
-                if ($totpResponse->successful()) {
-                    $response = $totpResponse;
-                }
-            }
+            } else {
+                // Explicit Approval Flow (for non-TOTP approval secrets)
+                $timestamp = (string) time();
+                $checksum = hash('sha256', $secret . $timestamp);
 
-            // Attempt 3: Direct body payload fallback (api_key in json body)
-            if (!$response->successful()) {
-                $payload = !empty($totp) ? ['api_key' => $key, 'totp' => $totp] : ['api_key' => $key, 'secret' => $secret];
-                $altResponse = Http::baseUrl($this->baseUrl)
+                $response = Http::baseUrl($this->baseUrl)
                     ->timeout($this->timeout)
                     ->withHeaders([
-                        'Accept' => 'application/json',
+                        'Authorization' => 'Bearer ' . $key,
                         'Content-Type' => 'application/json',
+                        'Accept' => 'application/json',
                         'X-API-VERSION' => '1.0',
                     ])
-                    ->post($endpoint, $payload);
+                    ->post($endpoint, [
+                        'key_type' => 'approval',
+                        'checksum' => $checksum,
+                        'timestamp' => $timestamp,
+                    ]);
                 if ($heartbeat !== null) {
                     $heartbeat();
-                }
-                if ($altResponse->successful()) {
-                    $response = $altResponse;
                 }
             }
 
@@ -762,19 +839,24 @@ class GrowwMarketDataProvider
                     return [
                         'success' => true,
                         'status' => 'CONNECTED',
-                        'message' => 'Groww access token generated successfully using API Key & Secret.',
+                        'retryable' => false,
+                        'message' => 'Groww access token generated successfully using ' . ($isTotpFlow ? 'TOTP authentication.' : 'API Key & Approval Secret.'),
                         'token' => $token,
                     ];
                 }
             }
 
             $errorMsg = $this->redactErrorMessage($this->extractErrorMessage($response));
+            if (!empty($totp)) {
+                $errorMsg = str_replace((string) $totp, '[REDACTED_TOTP]', $errorMsg);
+            }
 
             // Give user friendly instructions if session approval is required on Groww
-            if (stripos($errorMsg, 'approval required') !== false || stripos($errorMsg, 'Session approval') !== false) {
+            if (!$isTotpFlow && (stripos($errorMsg, 'approval required') !== false || stripos($errorMsg, 'Session approval') !== false)) {
                 $errorMsg = 'Session approval required: Please approve the API login request in your Groww mobile app or Groww Web, then click "⚡ Auto-Generate Token".';
             }
 
+            $isRetryable = $response->serverError() || $response->status() === 429;
             $this->logError("Groww token generation notice ({$response->status()}): {$errorMsg}");
             ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
             ScanSetting::set('groww_last_api_error', substr($errorMsg, 0, 500), 'market_data');
@@ -782,6 +864,7 @@ class GrowwMarketDataProvider
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'retryable' => $isRetryable,
                 'message' => $errorMsg,
             ];
         } catch (RecoveryLockException $e) {
@@ -791,6 +874,9 @@ class GrowwMarketDataProvider
                 $heartbeat();
             }
             $msg = $this->redactErrorMessage((string) $e->getMessage());
+            if (!empty($totp)) {
+                $msg = str_replace((string) $totp, '[REDACTED_TOTP]', $msg);
+            }
             $this->logError("Exception during Groww token generation: {$msg}");
             ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
             ScanSetting::set('groww_last_api_error', substr($msg, 0, 500), 'market_data');
@@ -798,6 +884,7 @@ class GrowwMarketDataProvider
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'retryable' => true,
                 'message' => "Connection error during token generation: {$msg}",
             ];
         }
@@ -834,79 +921,106 @@ class GrowwMarketDataProvider
     }
 
     /**
-     * Check whether Groww access token is present and not expired past 6:00 AM IST.
-     * If missing or expired, attempts automatic generation if API Key & Secret are configured.
+     * Check whether Groww access token is present and valid within the daily 06:00 AM IST window.
+     * If missing or expired, uses a shared cache lock and double-checked DB re-read before generating
+     * a new token so concurrent workers never race on /v1/token/api/access.
      */
     public function checkTokenStatus(?callable $heartbeat = null): array
     {
-        if (empty($this->accessToken)) {
+        $lastUpdateStr = ScanSetting::get('groww_last_token_update');
+        $needsRefresh = empty($this->accessToken)
+            || ($lastUpdateStr !== null && $lastUpdateStr !== '' && !$this->isTokenTimestampWithinDailyWindow((string) $lastUpdateStr));
+
+        if (!$needsRefresh) {
+            return [
+                'status' => 'VALID',
+                'message' => 'Token configured and within daily validity window.',
+                'valid' => true,
+            ];
+        }
+
+        $lockState = $this->acquireTokenRefreshLock($heartbeat, 15.0);
+
+        if (!$lockState['acquired']) {
+            // Lock timed out: recheck DB once in case peer completed renewal; never treat an expired token as valid
+            $freshToken = ScanSetting::getEncrypted('groww_access_token') ?? config('services.groww.access_token');
+            $freshUpdated = ScanSetting::get('groww_last_token_update');
+            if (!empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated !== null ? (string) $freshUpdated : null)) {
+                $this->accessToken = $freshToken;
+                return [
+                    'status' => 'VALID',
+                    'message' => 'Groww token renewed by concurrent worker.',
+                    'valid' => true,
+                ];
+            }
+
+            return [
+                'status' => 'AUTH_REQUIRED',
+                'retryable' => true,
+                'message' => 'Groww token refresh lock busy; timed out waiting for concurrent token renewal.',
+                'valid' => false,
+            ];
+        }
+
+        try {
+            // Re-read credentials & token timestamp inside lock before calling Groww API
+            $freshToken = ScanSetting::getEncrypted('groww_access_token') ?? config('services.groww.access_token');
+            $freshUpdated = ScanSetting::get('groww_last_token_update');
+            if (!empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated !== null ? (string) $freshUpdated : null)) {
+                $this->accessToken = $freshToken;
+                return [
+                    'status' => 'VALID',
+                    'message' => 'Groww token already renewed within current daily validity window.',
+                    'valid' => true,
+                ];
+            }
+
             $apiKey = $this->getApiKey();
             $apiSecret = $this->getApiSecret();
 
             if (!empty($apiKey) && !empty($apiSecret)) {
-                $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret, $heartbeat);
+                $exchange = $this->executeTokenExchange(trim($apiKey), trim($apiSecret), $heartbeat);
                 if ($exchange['success']) {
                     return [
                         'status' => 'VALID',
-                        'message' => 'Groww token automatically generated using API Key & Secret.',
+                        'message' => 'Groww token automatically renewed for today using stored credentials.',
                         'valid' => true,
                     ];
                 }
 
                 return [
                     'status' => 'AUTH_REQUIRED',
+                    'retryable' => (bool) ($exchange['retryable'] ?? false),
                     'message' => $exchange['message'],
+                    'valid' => false,
+                ];
+            }
+
+            if (empty($this->accessToken)) {
+                return [
+                    'status' => 'AUTH_REQUIRED',
+                    'retryable' => false,
+                    'message' => 'Groww credentials are not configured. Please enter your Groww API Key and Secret Token.',
                     'valid' => false,
                 ];
             }
 
             return [
                 'status' => 'AUTH_REQUIRED',
-                'message' => 'Groww credentials are not configured. Please enter your Groww API Key and Secret Token.',
+                'retryable' => false,
+                'message' => 'Groww access token expired at 06:00 AM IST. Re-authentication required.',
                 'valid' => false,
+                'expired_at' => $this->currentDailyExpiryCutoffIst()->toIso8601String(),
             ];
-        }
-
-        $lastUpdateStr = ScanSetting::get('groww_last_token_update');
-        if ($lastUpdateStr) {
-            $updatedAt = Carbon::parse($lastUpdateStr, 'Asia/Kolkata');
-            $now = Carbon::now('Asia/Kolkata');
-
-            // Daily 6 AM IST expiry threshold:
-            // If current time is past 6 AM today, the cutoff was today 6 AM.
-            // If current time is before 6 AM today, the cutoff was yesterday 6 AM.
-            $today6AM = Carbon::today('Asia/Kolkata')->setHour(6)->setMinute(0)->setSecond(0);
-            $cutoff = $now->gte($today6AM) ? $today6AM : $today6AM->copy()->subDay();
-
-            if ($updatedAt->lt($cutoff)) {
-                $apiKey = $this->getApiKey();
-                $apiSecret = $this->getApiSecret();
-
-                if (!empty($apiKey) && !empty($apiSecret)) {
-                    $exchange = $this->generateAccessTokenFromCredentials($apiKey, $apiSecret, $heartbeat);
-                    if ($exchange['success']) {
-                        return [
-                            'status' => 'VALID',
-                            'message' => 'Groww token automatically renewed for today using API Key & Secret.',
-                            'valid' => true,
-                        ];
-                    }
+        } finally {
+            if ($lockState['lock'] !== null) {
+                try {
+                    $lockState['lock']->release();
+                } catch (Throwable) {
+                    // Best-effort cleanup
                 }
-
-                return [
-                    'status' => 'AUTH_REQUIRED',
-                    'message' => 'Groww access token expired at 06:00 AM IST. Re-authentication required.',
-                    'valid' => false,
-                    'expired_at' => $cutoff->toIso8601String(),
-                ];
             }
         }
-
-        return [
-            'status' => 'VALID',
-            'message' => 'Token configured and within daily validity window.',
-            'valid' => true,
-        ];
     }
 
     /**
