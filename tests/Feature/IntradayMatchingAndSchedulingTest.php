@@ -60,6 +60,12 @@ class IntradayMatchingAndSchedulingTest extends TestCase
         }
     }
 
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
+    }
+
     protected function buildBullishMockInputs(): array
     {
         $niftySymbols = MarketUniverse::where('universe_type', 'NIFTY50')->pluck('symbol')->all();
@@ -259,39 +265,45 @@ class IntradayMatchingAndSchedulingTest extends TestCase
 
     public function test_groww_historical_5min_and_1day_endpoint_rejects_incomplete_candles(): void
     {
-        ScanSetting::setEncrypted('groww_access_token', 'test_token');
-        ScanSetting::set('groww_last_token_update', Carbon::parse("{$this->tradingDate} 07:00:00", 'Asia/Kolkata')->toDateTimeString());
+        Carbon::setTestNow(Carbon::parse("{$this->tradingDate} 08:00:00", 'Asia/Kolkata'));
 
-        Http::fake([
-            'api.groww.in/v1/historical/candles*candle_interval=1day*' => Http::response([
-                'status' => 'SUCCESS',
-                'payload' => [
-                    'candles' => [
-                        ['2026-12-15T00:00:00', 980, 1000, 975, 995, 100000],
+        try {
+            ScanSetting::setEncrypted('groww_access_token', 'test_token');
+            ScanSetting::set('groww_last_token_update', Carbon::parse("{$this->tradingDate} 07:00:00", 'Asia/Kolkata')->toDateTimeString());
+
+            Http::fake([
+                'api.groww.in/v1/historical/candles*candle_interval=1day*' => Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => [
+                        'candles' => [
+                            ['2026-12-15T00:00:00', 980, 1000, 975, 995, 100000],
+                        ],
                     ],
-                ],
-            ], 200),
-            'api.groww.in/v1/historical/candles*candle_interval=5minute*' => Http::response([
-                'status' => 'SUCCESS',
-                'payload' => [
-                    'candles' => [
-                        ['2026-12-16T09:15:00', 1001, 1010, 1000.5, 1008, 5000],
-                        // 09:20 candle ends at 09:25, which is > asOf (09:23) -> incomplete, MUST be skipped!
-                        ['2026-12-16T09:20:00', 1008, 1012, 1007, 1011, 1200],
+                ], 200),
+                'api.groww.in/v1/historical/candles*candle_interval=5minute*' => Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => [
+                        'candles' => [
+                            ['2026-12-16T09:15:00', 1001, 1010, 1000.5, 1008, 5000],
+                            // 09:20 candle ends at 09:25, which is > asOf (09:23) -> incomplete, MUST be skipped!
+                            ['2026-12-16T09:20:00', 1008, 1012, 1007, 1011, 1200],
+                        ],
                     ],
-                ],
-            ], 200),
-        ]);
+                ], 200),
+            ]);
 
-        $manager = app(IntradaySessionManager::class);
-        $session = $manager->initializeSession($this->tradingDate);
-        $this->assertEquals(1000.0, IntradayPreviousDayLevel::where('symbol', 'RELIANCE')->first()->previous_high);
+            $manager = app(IntradaySessionManager::class);
+            $session = $manager->initializeSession($this->tradingDate);
+            $this->assertEquals(1000.0, IntradayPreviousDayLevel::where('symbol', 'RELIANCE')->first()->previous_high);
 
-        $processor = app(IntradaySignalProcessor::class);
-        $res = $processor->processCycle($session, Carbon::parse("{$this->tradingDate} 09:23:00", 'Asia/Kolkata'));
+            $processor = app(IntradaySignalProcessor::class);
+            $res = $processor->processCycle($session, Carbon::parse("{$this->tradingDate} 09:23:00", 'Asia/Kolkata'));
 
-        $this->assertEquals(1, IntradayCandle::where('symbol', 'RELIANCE')->count());
-        $this->assertGreaterThanOrEqual(1, $res['candles']['skipped_incomplete']);
+            $this->assertEquals(1, IntradayCandle::where('symbol', 'RELIANCE')->count());
+            $this->assertGreaterThanOrEqual(1, $res['candles']['skipped_incomplete']);
+        } finally {
+            Carbon::setTestNow();
+        }
     }
 
     public function test_holiday_and_weekend_skip_scheduled_runs_and_sessions(): void
