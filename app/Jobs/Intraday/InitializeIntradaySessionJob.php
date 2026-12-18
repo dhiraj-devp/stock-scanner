@@ -102,10 +102,6 @@ class InitializeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
         ]);
 
         try {
-            if ($this->overlapLease !== null && $this->overlapLease->canRenew()) {
-                $this->overlapLease->renewOrFail();
-            }
-
             $prep = $sessionManager->prepareChunkedInitialization($dateStr);
             $session = $prep['session'];
             $log->update(['intraday_session_id' => $session->id]);

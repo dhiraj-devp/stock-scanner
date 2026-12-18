@@ -1524,4 +1524,229 @@ class ChunkedInitializationTest extends TestCase
             Carbon::setTestNow();
         }
     }
+
+    public function test_coordinator_holds_overlap_lock_blocks_concurrent_coordinator_and_releases_on_success_and_failure(): void
+    {
+        $date = '2026-12-18';
+        $baseNow = Carbon::parse("{$date} 09:15:00", 'Asia/Kolkata');
+        Carbon::setTestNow($baseNow);
+
+        $this->seedFnoUniverse(3);
+        $realUniverse = app(\App\Services\MarketData\UniverseManager::class);
+
+        $lockKey = "laravel-queue-overlap:intraday_init_{$date}";
+        $dbLockKey = Cache::store('database')->getPrefix() . $lockKey;
+        $lockHeldDuringExecution = false;
+        $concurrentBlockedDuringExecution = false;
+
+        $probingUniverse = new class($realUniverse, $date, $dbLockKey, $lockHeldDuringExecution, $concurrentBlockedDuringExecution) extends \App\Services\MarketData\UniverseManager {
+            public bool $probed = false;
+
+            public function __construct(
+                private \App\Services\MarketData\UniverseManager $inner,
+                private string $date,
+                private string $dbLockKey,
+                private bool &$lockHeldDuringExecution,
+                private bool &$concurrentBlockedDuringExecution
+            ) {}
+
+            public function getFnoConstituents(): \Illuminate\Support\Collection
+            {
+                if (!$this->probed) {
+                    $this->probed = true;
+                    $this->lockHeldDuringExecution = DB::table('cache_locks')
+                        ->where('key', $this->dbLockKey)
+                        ->where('expiration', '>', Carbon::now()->getTimestamp())
+                        ->exists();
+
+                    $secondJob = (new InitializeIntradaySessionJob($this->date))->withFakeQueueInteractions();
+
+                    $secondRan = false;
+                    $middleware = $secondJob->middleware()[0];
+                    $middleware->handle($secondJob, function () use (&$secondRan) {
+                        $secondRan = true;
+                    });
+
+                    $this->concurrentBlockedDuringExecution = !$secondRan && $secondJob->job->isReleased();
+                }
+
+                return $this->inner->getFnoConstituents();
+            }
+        };
+
+        $this->app->instance(\App\Services\MarketData\UniverseManager::class, $probingUniverse);
+        $this->app->forgetInstance(IntradaySessionManager::class);
+
+        try {
+            // 1. Success path: executes holding lock, blocks concurrent coordinator, releases on completion
+            dispatch(new InitializeIntradaySessionJob($date));
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 180));
+
+            $this->assertTrue($lockHeldDuringExecution, 'Coordinator overlap lock must be held while executing.');
+            $this->assertTrue($concurrentBlockedDuringExecution, 'Concurrent coordinator must be blocked and released back to queue.');
+            $this->assertFalse(
+                DB::table('cache_locks')->where('key', $dbLockKey)->exists(),
+                'Coordinator overlap lock must be released after successful execution.'
+            );
+            $this->assertSame(0, DB::table('failed_jobs')->count());
+            $this->assertSame(1, DB::table('job_batches')->count());
+
+            // 2. Failure path: missing F&O universe throws IncompleteInitializationException; middleware still releases lock
+            DB::table('jobs')->delete();
+            DB::table('job_batches')->delete();
+            MarketUniverse::query()->delete();
+
+            dispatch(new InitializeIntradaySessionJob($date));
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 180));
+
+            $this->assertFalse(
+                DB::table('cache_locks')->where('key', $dbLockKey)->exists(),
+                'Coordinator overlap lock must be released even when handle() fails.'
+            );
+            $this->assertDatabaseHas('intraday_automation_logs', [
+                'trading_date' => $date,
+                'job_type' => 'INTRADAY_SESSION_INIT',
+                'status' => 'FAILED',
+            ]);
+        } finally {
+            $this->app->forgetInstance(\App\Services\MarketData\UniverseManager::class);
+            $this->app->forgetInstance(IntradaySessionManager::class);
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_mysql_same_second_heartbeat_and_chunk_renewal_preserve_ownership_and_extend_ttl(): void
+    {
+        $date = '2026-12-18';
+        $baseNow = Carbon::parse("{$date} 09:15:00", 'Asia/Kolkata');
+        Carbon::setTestNow($baseNow);
+        $this->seedFnoUniverse(3);
+
+        $origCacheDefault = config('cache.default');
+        $origStoreConfig = config('cache.stores.mysql_strict_db');
+
+        // Custom DatabaseStore subclass whose DatabaseLock::refresh() simulates MySQL PDO's
+        // 0-affected-rows behavior when updated expiration equals the existing column value.
+        Cache::extend('mysql_strict_db', function ($app) {
+            $connection = $app['db']->connection(config('cache.stores.database.connection'));
+            $store = new class($connection, 'cache', '', 'cache_locks', [2, 100]) extends \Illuminate\Cache\DatabaseStore {
+                public function lock($name, $seconds = 0, $owner = null): \Illuminate\Contracts\Cache\Lock
+                {
+                    $owner ??= \Illuminate\Support\Str::random();
+                    $lockConn = $this->getLockConnection() ?? $this->getConnection();
+                    return new class($lockConn, $this->lockTable, $this->prefix . $name, $seconds, $owner, $this->lockLottery) extends \Illuminate\Cache\DatabaseLock {
+                        public function refresh($seconds = null)
+                        {
+                            $seconds ??= $this->seconds;
+                            $targetExpiration = $this->expiresAt($seconds);
+                            $existingExpiration = $this->connection->table($this->table)
+                                ->where('key', $this->name)
+                                ->where('owner', $this->owner)
+                                ->where('expiration', '>', $this->currentTime())
+                                ->value('expiration');
+
+                            if ($existingExpiration === null || (int) $existingExpiration === (int) $targetExpiration) {
+                                return false;
+                            }
+
+                            return parent::refresh($seconds);
+                        }
+                    };
+                }
+            };
+
+            return Cache::repository($store);
+        });
+
+        config([
+            'cache.stores.mysql_strict_db' => ['driver' => 'mysql_strict_db'],
+            'cache.default' => 'mysql_strict_db',
+        ]);
+        Cache::forgetDriver('mysql_strict_db');
+
+        try {
+            // 1. Coordinator must succeed in the same Unix second without triggering a failing refresh()
+            dispatch(new InitializeIntradaySessionJob($date));
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 180));
+            $this->assertSame(0, DB::table('failed_jobs')->count());
+            $this->assertSame(1, DB::table('jobs')->count());
+
+            // 2. Chunk job executes immediate same-second heartbeat cleanly, then renews TTL after +180s
+            $chunkKey = "laravel-queue-overlap:intraday_init_chunk_{$date}_0";
+            $sameSecondOk = false;
+            $renewedPastInitial = false;
+            $concurrentChunkBlocked = false;
+
+            $levelMock = $this->createMock(PreviousTradingDayLevelService::class);
+            $levelMock->expects($this->once())
+                ->method('syncSymbolsForSession')
+                ->willReturnCallback(function (IntradayTradingSession $session, array $symbols, $injected, $heartbeat) use (&$sameSecondOk, &$renewedPastInitial, &$concurrentChunkBlocked, $chunkKey, $baseNow) {
+                    // Already at frozen $baseNow (same Unix second as middleware lock acquisition)
+                    $initialExp = (int) DB::table('cache_locks')->where('key', $chunkKey)->value('expiration');
+                    $heartbeat();
+                    $sameSecondOk = true;
+
+                    $probe = Cache::lock($chunkKey, 260);
+                    $concurrentChunkBlocked = !$probe->get();
+                    if (!$concurrentChunkBlocked) {
+                        $probe->release();
+                    }
+
+                    // Advance +180s -> refresh() must update expiration to base + 180 + 260 (> initial)
+                    Carbon::setTestNow($baseNow->copy()->addSeconds(180));
+                    $heartbeat();
+                    $updatedExp = (int) DB::table('cache_locks')->where('key', $chunkKey)->value('expiration');
+                    $renewedPastInitial = $updatedExp > $initialExp;
+
+                    foreach ($symbols as $sym) {
+                        IntradayPreviousDayLevel::updateOrCreate(
+                            ['trading_date' => $session->trading_date, 'symbol' => $sym],
+                            [
+                                'intraday_session_id' => $session->id,
+                                'previous_trading_date' => '2026-12-17',
+                                'previous_high' => 1010.0,
+                                'previous_low' => 990.0,
+                                'previous_close' => 1000.0,
+                            ]
+                        );
+                    }
+
+                    return [
+                        'completed' => true,
+                        'stop_reason' => null,
+                        'cooldown_remaining_seconds' => 0.0,
+                        'total' => count($symbols),
+                        'stored' => count($symbols),
+                        'skipped_existing' => 0,
+                        'missing' => [],
+                        'errors' => [],
+                    ];
+                });
+            $this->app->instance(PreviousTradingDayLevelService::class, $levelMock);
+
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+
+            $this->assertTrue($sameSecondOk);
+            $this->assertTrue($concurrentChunkBlocked);
+            $this->assertTrue($renewedPastInitial);
+            $this->assertSame(0, DB::table('failed_jobs')->count());
+            $this->assertSame(0, DB::table('jobs')->count());
+            $this->assertFalse(DB::table('cache_locks')->where('key', $chunkKey)->exists());
+            $this->assertDatabaseHas('intraday_trading_sessions', [
+                'trading_date' => $date,
+                'session_status' => IntradayTradingSession::STATUS_RUNNING,
+            ]);
+        } finally {
+            config([
+                'cache.default' => $origCacheDefault,
+                'cache.stores.mysql_strict_db' => $origStoreConfig,
+            ]);
+            Cache::forgetDriver('mysql_strict_db');
+            Carbon::setTestNow();
+        }
+    }
 }

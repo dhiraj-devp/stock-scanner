@@ -16,11 +16,14 @@ class RenewableLock
     protected int $ttlSeconds;
     protected int $lastRefreshedTs = 0;
 
-    public function __construct(Lock $lock, string $key, int $ttlSeconds)
+    public function __construct(Lock $lock, string $key, int $ttlSeconds, ?int $lastRefreshedTs = null)
     {
         $this->lock = $lock;
         $this->key = $key;
         $this->ttlSeconds = $ttlSeconds;
+        if ($lastRefreshedTs !== null) {
+            $this->lastRefreshedTs = $lastRefreshedTs;
+        }
     }
 
     /**

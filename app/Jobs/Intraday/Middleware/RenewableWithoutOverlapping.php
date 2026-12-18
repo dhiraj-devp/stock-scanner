@@ -3,6 +3,7 @@
 namespace App\Jobs\Intraday\Middleware;
 
 use App\Services\Intraday\RenewableLock;
+use Carbon\Carbon;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
@@ -26,7 +27,12 @@ class RenewableWithoutOverlapping extends WithoutOverlapping
         );
 
         if ($lock->get()) {
-            $lease = new RenewableLock($lock, $lockKey, (int) $this->expiresAfter);
+            $lease = new RenewableLock(
+                $lock,
+                $lockKey,
+                (int) $this->expiresAfter,
+                Carbon::now()->getTimestamp()
+            );
             if (method_exists($job, 'setOverlapLease')) {
                 $job->setOverlapLease($lease);
             }
