@@ -62,6 +62,7 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
 
     public function handle(IntradaySessionManager $sessionManager, IntradaySignalProcessor $processor): void
     {
+        $jobStartedAt = microtime(true);
         $asOf = Carbon::parse($this->asOfTimeIst, 'Asia/Kolkata');
         $slot = $asOf->format('H:i');
 
@@ -90,14 +91,50 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
                 ? fn () => $this->overlapLease->renewOrFail()
                 : null;
 
-            $result = $heartbeat !== null
-                ? $processor->processCycle($session, $asOf, null, null, $heartbeat)
-                : $processor->processCycle($session, $asOf);
+            $result = $processor->processCycle(
+                $session,
+                $asOf,
+                null,
+                null,
+                $heartbeat,
+                (float) $this->timeout,
+                15.0,
+                75.0,
+                null,
+                $jobStartedAt
+            );
+
+            if (($result['status'] ?? '') === 'PAUSED') {
+                $cooldownRem = (float) ($result['cooldown_remaining_seconds'] ?? 0.0);
+                $delay = ($result['stop_reason'] ?? '') === 'RATE_LIMITED'
+                    ? max(2, min(120, (int) ceil($cooldownRem) + 1))
+                    : 2;
+
+                $log->update([
+                    'status' => 'RETRYING',
+                    'completed_at' => Carbon::now('Asia/Kolkata'),
+                    'error_message' => "Candle collection paused ({$result['stop_reason']}); releasing for resume in {$delay}s.",
+                    'payload' => [
+                        'stop_reason' => $result['stop_reason'] ?? null,
+                        'cooldown_remaining_seconds' => $cooldownRem,
+                        'stored_candles' => $result['candles']['stored'] ?? 0,
+                        'skipped_existing' => $result['candles']['skipped_existing'] ?? 0,
+                    ],
+                ]);
+
+                if ($this->job !== null) {
+                    $this->release($delay);
+                }
+
+                return;
+            }
+
             $log->update([
                 'status' => $result['status'] === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',
                 'completed_at' => Carbon::now('Asia/Kolkata'),
                 'payload' => [
                     'stored_candles' => $result['candles']['stored'] ?? 0,
+                    'skipped_existing' => $result['candles']['skipped_existing'] ?? 0,
                     'strategy_1' => $result['strategy_1']['status'] ?? null,
                     'strategy_2' => $result['strategy_2']['status'] ?? null,
                     'strategy_3' => $result['strategy_3']['status'] ?? null,

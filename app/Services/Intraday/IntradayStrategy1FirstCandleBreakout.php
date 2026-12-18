@@ -35,10 +35,16 @@ class IntradayStrategy1FirstCandleBreakout
 
     /**
      * Evaluate Strategy 1 (First-Candle Breakout) for the session after the 09:20-09:25 second candle closes.
+     * Remains retryable (WAITING) if required 09:15-09:25 candle collection is still incomplete.
      *
      * @return array{status: string, signals_created: int, evaluated: int, message: string, rejections: array<string, string>}
      */
-    public function evaluateSession(IntradayTradingSession $session, ?Carbon $asOfIst = null, ?callable $heartbeat = null): array
+    public function evaluateSession(
+        IntradayTradingSession $session,
+        ?Carbon $asOfIst = null,
+        ?callable $heartbeat = null,
+        bool $collectionIncomplete = false
+    ): array
     {
         if ($heartbeat !== null) {
             $heartbeat();
@@ -165,6 +171,18 @@ class IntradayStrategy1FirstCandleBreakout
 
         if ($heartbeat !== null) {
             $heartbeat();
+        }
+
+        if ($collectionIncomplete) {
+            $session->update(['strategy_1_status' => 'WAITING']);
+
+            return [
+                'status' => 'WAITING',
+                'signals_created' => $signalsCreated,
+                'evaluated' => $evaluated,
+                'message' => "Strategy 1 remains WAITING (09:15-09:25 candle collection incomplete; {$totalSignals} signal(s) persisted so far).",
+                'rejections' => $rejections,
+            ];
         }
 
         $finalStatus = $totalSignals > 0 ? 'COMPLETED' : 'NO_SIGNALS_FOUND';

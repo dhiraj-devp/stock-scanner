@@ -44,7 +44,12 @@ class IntradaySignalProcessor
         ?Carbon $asOfIst = null,
         ?array $injectedCandles = null,
         ?array $injectedDailyCandles = null,
-        ?callable $heartbeat = null
+        ?callable $heartbeat = null,
+        ?float $hardTimeoutSeconds = null,
+        float $safetyMarginSeconds = 15.0,
+        ?float $softBudgetSeconds = null,
+        ?callable $clockSeconds = null,
+        ?float $startedAtSeconds = null
     ): array {
         if ($heartbeat !== null) {
             $heartbeat();
@@ -69,8 +74,39 @@ class IntradaySignalProcessor
         // Enforce prerequisite: previous trading-day levels must already be initialized under initialization lock
         $this->sessionManager->assertPreviousDayLevelsReady($session);
 
-        // Collect completed 5-minute OHLCV candles
-        $candleResult = $this->candleService->collectCompletedCandles($session, $nowIst, $injectedCandles, $heartbeat);
+        // Collect completed 5-minute OHLCV candles incrementally within time budget
+        $candleResult = ($hardTimeoutSeconds !== null || $softBudgetSeconds !== null || $clockSeconds !== null || $startedAtSeconds !== null)
+            ? $this->candleService->collectCompletedCandlesWithinBudget(
+                $session,
+                $nowIst,
+                $injectedCandles,
+                $heartbeat,
+                $hardTimeoutSeconds,
+                $safetyMarginSeconds,
+                $softBudgetSeconds,
+                $clockSeconds,
+                $startedAtSeconds
+            )
+            : $this->candleService->collectCompletedCandles($session, $nowIst, $injectedCandles, $heartbeat);
+
+        if (($candleResult['completed'] ?? true) === false) {
+            if (!empty($candleResult['latest_candle_end'])) {
+                $session->update([
+                    'last_processed_candle_at' => $candleResult['latest_candle_end'],
+                ]);
+            }
+
+            return [
+                'status' => 'PAUSED',
+                'stop_reason' => $candleResult['stop_reason'] ?? 'PAUSED',
+                'cooldown_remaining_seconds' => (float) ($candleResult['cooldown_remaining_seconds'] ?? 0.0),
+                'candles' => $candleResult,
+                'strategy_1' => null,
+                'strategy_2' => null,
+                'strategy_3' => null,
+                'matching' => null,
+            ];
+        }
 
         $s1Result = null;
         $s2Result = null;
@@ -79,9 +115,12 @@ class IntradaySignalProcessor
         $time0925 = Carbon::parse($tradingDate . ' 09:25:00', 'Asia/Kolkata');
         $time0935 = Carbon::parse($tradingDate . ' 09:35:00', 'Asia/Kolkata');
 
-        // Strategy 1 evaluates once after 09:20-09:25 closes
+        $openingWindowIncomplete = !empty($candleResult['errors'])
+            || (array_key_exists('opening_window_complete', $candleResult) && !$candleResult['opening_window_complete']);
+
+        // Strategy 1 evaluates after 09:20-09:25 closes, staying WAITING if 09:15-09:25 collection is incomplete
         if ($nowIst->gte($time0925)) {
-            $s1Result = $this->strategy1->evaluateSession($session, $nowIst, $heartbeat);
+            $s1Result = $this->strategy1->evaluateSession($session, $nowIst, $heartbeat, $openingWindowIncomplete);
         }
 
         // Strategy 2 evaluates every completed 5-min candle from 09:20-09:25 until 11:00
