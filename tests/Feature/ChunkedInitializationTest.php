@@ -1749,4 +1749,138 @@ class ChunkedInitializationTest extends TestCase
             Carbon::setTestNow();
         }
     }
+
+    public function test_monday_december_21_resolves_friday_or_pre_holiday_trading_day_across_chunks(): void
+    {
+        $mondayDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$mondayDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$mondayDate} 07:00:00");
+
+        $clock = 1797824700.0;
+        $this->bindFastVirtualProvider($clock);
+
+        $this->seedFnoUniverse(2);
+
+        Http::fake([
+            'api.groww.in/v1/historical/candles*candle_interval=1day*' => Http::response([
+                'status' => 'SUCCESS',
+                'payload' => [
+                    'candles' => [
+                        ['2026-12-17T00:00:00', 940.0, 960.0, 930.0, 955.0, 120000],
+                        ['2026-12-18T00:00:00', 955.0, 990.0, 950.0, 985.0, 150000], // Friday
+                        ['2026-12-19T00:00:00', 985.0, 999.0, 980.0, 995.0, 10],     // Saturday -> excluded
+                        ['2026-12-20T00:00:00', 995.0, 1010.0, 990.0, 1005.0, 10],   // Sunday -> excluded
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        dispatch(new InitializeIntradaySessionJob($mondayDate));
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+
+        $this->assertDatabaseHas('intraday_trading_sessions', [
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_RUNNING,
+        ]);
+        $this->assertDatabaseHas('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM001',
+            'previous_trading_date' => '2026-12-18',
+            'previous_high' => 990.0,
+            'previous_low' => 950.0,
+        ]);
+
+        // Holiday Friday 2026-12-18 must fall back to Thursday 2026-12-17 cleanly
+        IntradayPreviousDayLevel::where('trading_date', $mondayDate)->delete();
+        MarketHoliday::create([
+            'holiday_date' => '2026-12-18',
+            'description' => 'Special Holiday',
+            'is_trading_holiday' => true,
+        ]);
+        $session = IntradayTradingSession::where('trading_date', $mondayDate)->first();
+        $resHoliday = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession($session, ['FNOSYM001']);
+
+        $this->assertTrue($resHoliday['completed']);
+        $this->assertDatabaseHas('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM001',
+            'previous_trading_date' => '2026-12-17',
+            'previous_high' => 960.0,
+            'previous_low' => 930.0,
+        ]);
+    }
+
+    public function test_chunk_job_fails_fast_via_max_exceptions_on_auth_required_and_missing_instrument(): void
+    {
+        $mondayDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$mondayDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$mondayDate} 07:00:00");
+
+        $clock = 1797824700.0;
+        $this->bindFastVirtualProvider($clock);
+
+        $this->seedFnoUniverse(2);
+
+        // First symbol succeeds; second symbol triggers 401 AUTH_REQUIRED -> chunk must throw (NOT release every 2s)
+        $callCount = 0;
+        Http::fake([
+            'api.groww.in/v1/historical/candles*candle_interval=1day*' => function () use (&$callCount) {
+                $callCount++;
+                if ($callCount === 1) {
+                    return Http::response([
+                        'status' => 'SUCCESS',
+                        'payload' => [
+                            'candles' => [
+                                ['2026-12-18T00:00:00', 955.0, 990.0, 950.0, 985.0, 150000],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                return Http::response(['status' => 'FAILURE', 'message' => 'Unauthorized token'], 401);
+            },
+        ]);
+
+        dispatch(new InitializeIntradaySessionJob($mondayDate));
+        // 1. Run coordinator
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+
+        // 2. Run chunk through 5 exceptions -> must land in failed_jobs (not loop endlessly) while keeping FNOSYM001 saved
+        $attemptsRun = 0;
+        while (DB::table('jobs')->where('queue', 'intraday')->count() > 0 && $attemptsRun < 10) {
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', [
+                'connection' => 'database',
+                '--queue' => 'intraday',
+                '--once' => true,
+                '--tries' => 0,
+                '--timeout' => 240,
+            ])->assertSuccessful();
+            $attemptsRun++;
+        }
+
+        $this->assertSame(5, $attemptsRun, 'AUTH_REQUIRED must consume maxExceptions=5 instead of spinning via release(2).');
+        $this->assertSame(1, DB::table('failed_jobs')->count());
+        $this->assertDatabaseHas('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM001',
+        ]);
+        $this->assertDatabaseHas('intraday_trading_sessions', [
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_FAILED,
+        ]);
+
+        // Missing MarketInstrument row must also reject without fabricating NSE-FNOSYM002
+        MarketInstrument::where('trading_symbol', 'FNOSYM002')->update(['is_active' => false]);
+        $session = IntradayTradingSession::where('trading_date', $mondayDate)->first();
+        $resMissing = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession($session, ['FNOSYM002']);
+
+        $this->assertTrue($resMissing['completed']);
+        $this->assertSame(['FNOSYM002'], $resMissing['missing']);
+        $this->assertStringContainsString('Missing active Groww instrument mapping', $resMissing['errors']['FNOSYM002'] ?? '');
+    }
 }

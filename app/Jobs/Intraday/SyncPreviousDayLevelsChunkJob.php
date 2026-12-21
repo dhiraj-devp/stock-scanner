@@ -146,6 +146,12 @@ class SyncPreviousDayLevelsChunkJob implements ShouldQueue
             );
 
             if (!$result['completed']) {
+                if (($result['stop_reason'] ?? '') === 'AUTH_REQUIRED') {
+                    throw new IncompleteInitializationException(
+                        "Initialization chunk {$this->chunkIndex} for {$this->tradingDate} aborted on Groww authentication error (AUTH_REQUIRED)."
+                    );
+                }
+
                 $cooldownRem = (float) ($result['cooldown_remaining_seconds'] ?? 0.0);
                 $delay = ($result['stop_reason'] ?? '') === 'RATE_LIMITED'
                     ? max(2, min(300, (int) ceil($cooldownRem) + 1))

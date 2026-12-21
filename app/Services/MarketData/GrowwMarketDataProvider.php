@@ -34,17 +34,27 @@ class GrowwMarketDataProvider
 
     protected string $baseUrl = 'https://api.groww.in';
     protected ?string $accessToken = null;
+    protected bool $explicitTokenOverride = false;
     protected GrowwRateLimiter $rateLimiter;
     protected ScannerLogger $scannerLogger;
+    protected GrowwCredentialService $credentialService;
     protected int $timeout;
     protected int $retryCount;
 
-    public function __construct(?string $accessToken = null, ?GrowwRateLimiter $rateLimiter = null, ?ScannerLogger $scannerLogger = null)
-    {
-        $this->accessToken = $accessToken 
-            ?? ScanSetting::getEncrypted('groww_access_token') 
-            ?? config('services.groww.access_token');
+    public function __construct(
+        ?string $accessToken = null,
+        ?GrowwRateLimiter $rateLimiter = null,
+        ?ScannerLogger $scannerLogger = null,
+        ?GrowwCredentialService $credentialService = null
+    ) {
         $this->scannerLogger = $scannerLogger ?? app(ScannerLogger::class);
+        $this->credentialService = $credentialService ?? app(GrowwCredentialService::class);
+        if ($accessToken !== null && trim($accessToken) !== '') {
+            $this->accessToken = trim($accessToken);
+            $this->explicitTokenOverride = true;
+        } else {
+            $this->accessToken = $this->credentialService->getAccessToken();
+        }
 
         $perSec = $this->validateBoundedInt(
             'groww_api_rate_limit_per_sec',
@@ -612,45 +622,49 @@ class GrowwMarketDataProvider
     }
 
     /**
-     * Easily save and encrypt Groww API credentials.
+     * Save, trim, encrypt, and invalidate cache for Groww API credentials.
      */
     public static function saveCredentials(?string $token, ?string $apiKey = null, ?string $apiSecret = null): void
     {
-        $now = Carbon::now('Asia/Kolkata');
+        app(GrowwCredentialService::class)->saveCredentials($token, $apiKey, $apiSecret);
+    }
 
-        if (!empty($token)) {
-            ScanSetting::setEncrypted('groww_access_token', trim($token), 'market_data', 'Encrypted Groww Bearer access token');
-            ScanSetting::set('groww_last_token_update', $now->toDateTimeString(), 'market_data');
-            ScanSetting::set('groww_last_connection_status', 'TOKEN_UPDATED', 'market_data');
-        }
+    public function getCredentialService(): GrowwCredentialService
+    {
+        return $this->credentialService;
+    }
 
-        if ($apiKey !== null && $apiKey !== '') {
-            ScanSetting::setEncrypted('groww_api_key', trim($apiKey), 'market_data', 'Encrypted Groww API Key');
-        }
-
-        if ($apiSecret !== null && $apiSecret !== '') {
-            ScanSetting::setEncrypted('groww_api_secret', trim($apiSecret), 'market_data', 'Encrypted Groww API Secret / Secret Token');
-        }
+    public function refreshCredentialsFromStore(): self
+    {
+        $this->explicitTokenOverride = false;
+        $this->credentialService->invalidateCache();
+        $this->accessToken = $this->credentialService->getAccessToken();
+        return $this;
     }
 
     public function getApiKey(): ?string
     {
-        return ScanSetting::getEncrypted('groww_api_key') ?? config('services.groww.api_key');
+        return $this->credentialService->getApiKey();
     }
 
     public function getApiSecret(): ?string
     {
-        return ScanSetting::getEncrypted('groww_api_secret') ?? config('services.groww.api_secret');
+        return $this->credentialService->getApiSecret();
     }
 
     public function setAccessToken(string $token): self
     {
-        $this->accessToken = $token;
+        $trimmed = trim($token);
+        $this->accessToken = $trimmed;
+        $this->explicitTokenOverride = $trimmed !== '';
         return $this;
     }
 
     public function getAccessToken(): ?string
     {
+        if (!$this->explicitTokenOverride) {
+            $this->accessToken = $this->credentialService->getAccessToken();
+        }
         return $this->accessToken;
     }
 
@@ -734,15 +748,29 @@ class GrowwMarketDataProvider
         ?string $apiSecret = null,
         ?callable $heartbeat = null
     ): array {
-        $key = $apiKey ?? $this->getApiKey();
-        $secret = $apiSecret ?? $this->getApiSecret();
+        $resolved = $this->credentialService->resolveCredentials();
+        $useExplicit = ($apiKey !== null || $apiSecret !== null);
+        $key = trim((string) ($apiKey ?? $resolved['api_key'] ?? ''));
+        $secret = trim((string) ($apiSecret ?? $resolved['api_secret'] ?? ''));
 
-        if (empty($key) || empty($secret)) {
+        if ($key === '' || $secret === '') {
+            if (!$useExplicit) {
+                $this->credentialService->logCredentialAvailability('TOKEN_EXCHANGE_PRECHECK', $resolved);
+            }
+            $message = $resolved['db_decryption_error'] && !$useExplicit
+                ? 'Stored Groww API credentials could not be decrypted. Please re-enter and save your Groww API Key and Secret Token.'
+                : ($key === '' && $secret === ''
+                    ? 'Groww API Key and Secret Token are required to generate an access token.'
+                    : ($key === ''
+                        ? 'Groww API Key is missing. Both API Key and Secret Token are required.'
+                        : 'Groww API Secret Token is missing. Both API Key and Secret Token are required.'));
+
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
                 'retryable' => false,
-                'message' => 'Groww API Key and Secret Token are required to generate an access token.',
+                'message' => $message,
             ];
         }
 
@@ -751,13 +779,30 @@ class GrowwMarketDataProvider
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => GrowwCredentialService::ERROR_AUTH_ENDPOINT,
                 'retryable' => true,
                 'message' => 'Groww token refresh lock busy; timed out waiting to acquire token generation lock.',
             ];
         }
 
         try {
-            return $this->executeTokenExchange(trim($key), trim($secret), $heartbeat);
+            if (!$useExplicit) {
+                $latest = $this->credentialService->resolveCredentials();
+                $this->credentialService->logCredentialAvailability('TOKEN_EXCHANGE', $latest);
+                $key = trim((string) ($latest['api_key'] ?? ''));
+                $secret = trim((string) ($latest['api_secret'] ?? ''));
+                if ($key === '' || $secret === '') {
+                    return [
+                        'success' => false,
+                        'status' => 'AUTH_REQUIRED',
+                        'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
+                        'retryable' => false,
+                        'message' => 'Groww API Key and Secret Token are missing in persisted storage.',
+                    ];
+                }
+            }
+
+            return $this->executeTokenExchange($key, $secret, $heartbeat);
         } finally {
             if ($lockState['lock'] !== null) {
                 try {
@@ -830,8 +875,10 @@ class GrowwMarketDataProvider
                 $token = $data['token'] ?? $data['access_token'] ?? $data['data']['token'] ?? $data['data']['access_token'] ?? null;
 
                 if (!empty($token)) {
-                    self::saveCredentials($token, $key, $secret);
-                    $this->accessToken = $token;
+                    $trimmedToken = trim((string) $token);
+                    $this->credentialService->saveCredentials($trimmedToken, $key, $secret);
+                    $this->accessToken = $trimmedToken;
+                    $this->explicitTokenOverride = false;
                     ScanSetting::set('groww_last_connection_status', 'CONNECTED', 'market_data');
                     ScanSetting::set('groww_last_token_update', Carbon::now('Asia/Kolkata')->toDateTimeString(), 'market_data');
                     ScanSetting::set('groww_last_api_error', null, 'market_data');
@@ -839,11 +886,22 @@ class GrowwMarketDataProvider
                     return [
                         'success' => true,
                         'status' => 'CONNECTED',
+                        'error_category' => null,
                         'retryable' => false,
                         'message' => 'Groww access token generated successfully using ' . ($isTotpFlow ? 'TOTP authentication.' : 'API Key & Approval Secret.'),
-                        'token' => $token,
+                        'token' => $trimmedToken,
                     ];
                 }
+
+                $this->logError('Groww token endpoint returned HTTP ' . $response->status() . ' without access token.');
+                ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
+                return [
+                    'success' => false,
+                    'status' => 'AUTH_REQUIRED',
+                    'error_category' => GrowwCredentialService::ERROR_AUTH_ENDPOINT,
+                    'retryable' => false,
+                    'message' => 'Groww authentication endpoint succeeded without returning a Bearer token.',
+                ];
             }
 
             $errorMsg = $this->redactErrorMessage($this->extractErrorMessage($response));
@@ -856,14 +914,20 @@ class GrowwMarketDataProvider
                 $errorMsg = 'Session approval required: Please approve the API login request in your Groww mobile app or Groww Web, then click "⚡ Auto-Generate Token".';
             }
 
-            $isRetryable = $response->serverError() || $response->status() === 429;
-            $this->logError("Groww token generation notice ({$response->status()}): {$errorMsg}");
+            $httpStatus = $response->status();
+            $isRetryable = $response->serverError() || $httpStatus === 429;
+            $errorCategory = in_array($httpStatus, [400, 401, 403], true)
+                ? GrowwCredentialService::ERROR_INVALID_CREDENTIALS
+                : GrowwCredentialService::ERROR_AUTH_ENDPOINT;
+
+            $this->logError("Groww token generation notice ({$httpStatus}): {$errorMsg}");
             ScanSetting::set('groww_last_connection_status', 'AUTH_REQUIRED', 'market_data');
             ScanSetting::set('groww_last_api_error', substr($errorMsg, 0, 500), 'market_data');
 
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => $errorCategory,
                 'retryable' => $isRetryable,
                 'message' => $errorMsg,
             ];
@@ -884,6 +948,7 @@ class GrowwMarketDataProvider
             return [
                 'success' => false,
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => GrowwCredentialService::ERROR_NETWORK,
                 'retryable' => true,
                 'message' => "Connection error during token generation: {$msg}",
             ];
@@ -927,13 +992,32 @@ class GrowwMarketDataProvider
      */
     public function checkTokenStatus(?callable $heartbeat = null): array
     {
-        $lastUpdateStr = ScanSetting::get('groww_last_token_update');
+        $resolved = $this->credentialService->resolveCredentials();
+        if (!$this->explicitTokenOverride) {
+            $this->accessToken = $resolved['access_token'];
+        }
+
+        $lastUpdateStr = $resolved['last_token_update'];
+        $timestampValid = $lastUpdateStr !== null && $lastUpdateStr !== '' && $this->isTokenTimestampWithinDailyWindow($lastUpdateStr);
+        $missingTimestampWithKeys = !$this->explicitTokenOverride
+            && empty($lastUpdateStr)
+            && !empty($this->accessToken)
+            && $resolved['has_api_key']
+            && $resolved['has_api_secret'];
+        $revokedTokenWithKeys = !$this->explicitTokenOverride
+            && ($resolved['last_connection_status'] ?? null) === 'AUTH_REQUIRED'
+            && $resolved['has_api_key']
+            && $resolved['has_api_secret'];
+
         $needsRefresh = empty($this->accessToken)
-            || ($lastUpdateStr !== null && $lastUpdateStr !== '' && !$this->isTokenTimestampWithinDailyWindow((string) $lastUpdateStr));
+            || ($lastUpdateStr !== null && $lastUpdateStr !== '' && !$timestampValid)
+            || $missingTimestampWithKeys
+            || $revokedTokenWithKeys;
 
         if (!$needsRefresh) {
             return [
                 'status' => 'VALID',
+                'error_category' => null,
                 'message' => 'Token configured and within daily validity window.',
                 'valid' => true,
             ];
@@ -943,12 +1027,16 @@ class GrowwMarketDataProvider
 
         if (!$lockState['acquired']) {
             // Lock timed out: recheck DB once in case peer completed renewal; never treat an expired token as valid
-            $freshToken = ScanSetting::getEncrypted('groww_access_token') ?? config('services.groww.access_token');
-            $freshUpdated = ScanSetting::get('groww_last_token_update');
-            if (!empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated !== null ? (string) $freshUpdated : null)) {
+            $freshCreds = $this->credentialService->resolveCredentials();
+            $freshToken = $freshCreds['access_token'];
+            $freshUpdated = $freshCreds['last_token_update'];
+            $freshRevoked = ($freshCreds['last_connection_status'] ?? null) === 'AUTH_REQUIRED';
+            if (!$freshRevoked && !empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated)) {
                 $this->accessToken = $freshToken;
+                $this->explicitTokenOverride = false;
                 return [
                     'status' => 'VALID',
+                    'error_category' => null,
                     'message' => 'Groww token renewed by concurrent worker.',
                     'valid' => true,
                 ];
@@ -956,6 +1044,7 @@ class GrowwMarketDataProvider
 
             return [
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => GrowwCredentialService::ERROR_AUTH_ENDPOINT,
                 'retryable' => true,
                 'message' => 'Groww token refresh lock busy; timed out waiting for concurrent token renewal.',
                 'valid' => false,
@@ -964,25 +1053,32 @@ class GrowwMarketDataProvider
 
         try {
             // Re-read credentials & token timestamp inside lock before calling Groww API
-            $freshToken = ScanSetting::getEncrypted('groww_access_token') ?? config('services.groww.access_token');
-            $freshUpdated = ScanSetting::get('groww_last_token_update');
-            if (!empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated !== null ? (string) $freshUpdated : null)) {
+            $freshCreds = $this->credentialService->resolveCredentials();
+            $this->credentialService->logCredentialAvailability('TOKEN_STATUS_CHECK', $freshCreds);
+
+            $freshToken = $freshCreds['access_token'];
+            $freshUpdated = $freshCreds['last_token_update'];
+            $freshRevoked = ($freshCreds['last_connection_status'] ?? null) === 'AUTH_REQUIRED';
+            if (!$freshRevoked && !empty($freshToken) && $this->isTokenTimestampWithinDailyWindow($freshUpdated)) {
                 $this->accessToken = $freshToken;
+                $this->explicitTokenOverride = false;
                 return [
                     'status' => 'VALID',
+                    'error_category' => null,
                     'message' => 'Groww token already renewed within current daily validity window.',
                     'valid' => true,
                 ];
             }
 
-            $apiKey = $this->getApiKey();
-            $apiSecret = $this->getApiSecret();
+            $apiKey = trim((string) ($freshCreds['api_key'] ?? ''));
+            $apiSecret = trim((string) ($freshCreds['api_secret'] ?? ''));
 
-            if (!empty($apiKey) && !empty($apiSecret)) {
-                $exchange = $this->executeTokenExchange(trim($apiKey), trim($apiSecret), $heartbeat);
+            if ($apiKey !== '' && $apiSecret !== '') {
+                $exchange = $this->executeTokenExchange($apiKey, $apiSecret, $heartbeat);
                 if ($exchange['success']) {
                     return [
                         'status' => 'VALID',
+                        'error_category' => null,
                         'message' => 'Groww token automatically renewed for today using stored credentials.',
                         'valid' => true,
                     ];
@@ -990,8 +1086,19 @@ class GrowwMarketDataProvider
 
                 return [
                     'status' => 'AUTH_REQUIRED',
+                    'error_category' => $exchange['error_category'] ?? GrowwCredentialService::ERROR_AUTH_ENDPOINT,
                     'retryable' => (bool) ($exchange['retryable'] ?? false),
                     'message' => $exchange['message'],
+                    'valid' => false,
+                ];
+            }
+
+            if ($freshCreds['db_decryption_error']) {
+                return [
+                    'status' => 'AUTH_REQUIRED',
+                    'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
+                    'retryable' => false,
+                    'message' => 'Stored Groww API credentials could not be decrypted. Please re-enter and save your Groww API Key and Secret Token.',
                     'valid' => false,
                 ];
             }
@@ -999,6 +1106,7 @@ class GrowwMarketDataProvider
             if (empty($this->accessToken)) {
                 return [
                     'status' => 'AUTH_REQUIRED',
+                    'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
                     'retryable' => false,
                     'message' => 'Groww credentials are not configured. Please enter your Groww API Key and Secret Token.',
                     'valid' => false,
@@ -1007,6 +1115,7 @@ class GrowwMarketDataProvider
 
             return [
                 'status' => 'AUTH_REQUIRED',
+                'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
                 'retryable' => false,
                 'message' => 'Groww access token expired at 06:00 AM IST. Re-authentication required.',
                 'valid' => false,
@@ -1365,8 +1474,42 @@ class GrowwMarketDataProvider
         }
 
         $json = $result['response']->json();
-        $payload = (isset($json['payload']) && is_array($json['payload'])) ? $json['payload'] : $json;
-        $rawCandles = (isset($payload['candles']) && is_array($payload['candles'])) ? $payload['candles'] : [];
+        if (!is_array($json)) {
+            return [
+                'success' => false,
+                'status' => 'INVALID_PAYLOAD',
+                'status_code' => $result['status_code'],
+                'message' => 'Groww historical candles response is not valid JSON.',
+                'candles' => [],
+            ];
+        }
+
+        if (array_key_exists('payload', $json)) {
+            if (!is_array($json['payload'])) {
+                return [
+                    'success' => false,
+                    'status' => 'INVALID_PAYLOAD',
+                    'status_code' => $result['status_code'],
+                    'message' => 'Groww historical candles response has non-array payload.',
+                    'candles' => [],
+                ];
+            }
+            $payload = $json['payload'];
+        } else {
+            $payload = $json;
+        }
+
+        if (!array_key_exists('candles', $payload) || !is_array($payload['candles'])) {
+            return [
+                'success' => false,
+                'status' => 'INVALID_PAYLOAD',
+                'status_code' => $result['status_code'],
+                'message' => 'Groww historical candles response is missing a valid candles array.',
+                'candles' => [],
+            ];
+        }
+
+        $rawCandles = $payload['candles'];
 
         return [
             'success' => true,

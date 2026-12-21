@@ -16,6 +16,7 @@ use App\Models\StockScan;
 use App\Services\Intraday\RecoveryLockException;
 use App\Services\MarketData\GrowwMarketDataProvider;
 use App\Services\MarketData\MarketBreadthCalculator;
+use App\Services\MarketData\MarketDataService;
 use App\Services\MarketData\MarketDirectionResolver;
 use App\Services\MarketData\UniverseManager;
 use Carbon\Carbon;
@@ -27,6 +28,7 @@ use Throwable;
 class StockScanOrchestrator
 {
     protected GrowwMarketDataProvider $provider;
+    protected MarketDataService $marketDataService;
     protected UniverseManager $universeManager;
     protected MarketBreadthCalculator $breadthCalculator;
     protected MarketDirectionResolver $directionResolver;
@@ -47,10 +49,12 @@ class StockScanOrchestrator
         ?Method2FnoGainersLosers $method2 = null,
         ?Method3SectorHeatmap $method3 = null,
         ?CommonStockCalculator $commonCalculator = null,
-        ?ScannerLogger $logger = null
+        ?ScannerLogger $logger = null,
+        ?MarketDataService $marketDataService = null
     ) {
         $this->logger = $logger ?? app(ScannerLogger::class);
         $this->provider = $provider ?? new GrowwMarketDataProvider(null, null, $this->logger);
+        $this->marketDataService = $marketDataService ?? new MarketDataService($this->provider);
         $this->universeManager = $universeManager ?? new UniverseManager();
         $this->breadthCalculator = $breadthCalculator ?? new MarketBreadthCalculator();
         $this->directionResolver = $directionResolver ?? new MarketDirectionResolver();
@@ -420,13 +424,36 @@ class StockScanOrchestrator
             'symbols' => $batchSymbols,
         ]);
 
-        // Fetch quotes using GrowwMarketDataProvider
+        // Fetch quotes through centralized MarketDataService (validates OHLC/LTP sanity and auth short-circuit;
+        // enforceFreshness=false preserves live index quotes where Groww omits last_trade_time)
         $batchQuotes = $this->activeScanHeartbeat !== null
-            ? $this->provider->getQuotes($batchSymbols, 'CASH', 'NSE', $scan->id, $this->activeScanHeartbeat)
-            : $this->provider->getQuotes($batchSymbols, 'CASH', 'NSE', $scan->id);
+            ? $this->marketDataService->fetchQuotes($batchSymbols, 'CASH', 'NSE', $scan->id, $this->activeScanHeartbeat, false)
+            : $this->marketDataService->fetchQuotes($batchSymbols, 'CASH', 'NSE', $scan->id, null, false);
 
         // Save batch quotes to persistent disk cache
         $this->saveCachedQuotes($scan->id, $batchQuotes);
+
+        foreach ($batchQuotes as $qRes) {
+            if (($qRes['status'] ?? '') === 'AUTH_REQUIRED') {
+                $msg = 'Groww Authentication Required: ' . ($qRes['message'] ?? 'Bearer token rejected during market data collection.');
+                $scan->update([
+                    'scan_status' => 'blocked',
+                    'execution_stage' => StockScan::STAGE_13_COMPLETED,
+                    'market_direction' => 'INVALID',
+                    'final_market_reason' => $msg,
+                    'error_message' => $msg,
+                    'completed_at' => Carbon::now('Asia/Kolkata'),
+                ]);
+
+                $this->logger->warning('AUTH', $msg, [
+                    'stage' => StockScan::STAGE_4_MARKET_DATA_COLLECTION,
+                ]);
+
+                ScanLock::release('stock_scanner_scan', $scan->scan_reference);
+
+                return $this->formatStatusResponse($scan, $msg, false);
+            }
+        }
 
         $nextBatch = $currentBatch + 1;
         $processedCount = min(count($queue), $nextBatch * $batchSize);
@@ -646,10 +673,29 @@ class StockScanOrchestrator
                             ($this->activeScanHeartbeat)();
                         }
                         $quoteRes = $this->activeScanHeartbeat !== null
-                            ? $this->provider->getQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id, $this->activeScanHeartbeat)
-                            : $this->provider->getQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id);
+                            ? $this->marketDataService->fetchQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id, $this->activeScanHeartbeat)
+                            : $this->marketDataService->fetchQuote($contract['trading_symbol'], 'FNO', 'NSE', $scan->id);
                         if ($this->activeScanHeartbeat !== null) {
                             ($this->activeScanHeartbeat)();
+                        }
+                        if (($quoteRes['status'] ?? '') === 'AUTH_REQUIRED') {
+                            $msg = 'Groww Authentication Required: ' . ($quoteRes['message'] ?? 'Bearer token rejected during Method 1 OI collection.');
+                            $scan->update([
+                                'scan_status' => 'blocked',
+                                'execution_stage' => StockScan::STAGE_13_COMPLETED,
+                                'market_direction' => 'INVALID',
+                                'final_market_reason' => $msg,
+                                'error_message' => $msg,
+                                'completed_at' => Carbon::now('Asia/Kolkata'),
+                            ]);
+
+                            $this->logger->warning('AUTH', $msg, [
+                                'stage' => StockScan::STAGE_8_METHOD_1,
+                            ]);
+
+                            ScanLock::release('stock_scanner_scan', $scan->scan_reference);
+
+                            return $this->formatStatusResponse($scan, $msg, false);
                         }
                         if ($quoteRes['success'] && isset($quoteRes['data'])) {
                             $qData = $quoteRes['data'];

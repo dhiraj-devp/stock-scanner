@@ -186,7 +186,7 @@ class GrowwCredentialsTest extends TestCase
         ]);
     }
 
-    public function test_saving_credentials_always_succeeds_even_when_groww_returns_error_array(): void
+    public function test_saving_credentials_returns_explicit_failure_when_groww_token_exchange_fails(): void
     {
         // Mock Groww returning the exact nested error array returned during approval requirement
         Http::fake([
@@ -214,10 +214,12 @@ class GrowwCredentialsTest extends TestCase
             'test_now' => true,
         ]);
 
-        // MUST be 200 with success: true because credentials were saved to database!
-        $response->assertStatus(200);
+        // Credentials ARE persisted, but endpoint NEVER silently returns success=true when token generation fails
+        $response->assertStatus(422);
         $response->assertJson([
-            'success' => true,
+            'success' => false,
+            'credentials_saved' => true,
+            'error_category' => \App\Services\MarketData\GrowwCredentialService::ERROR_INVALID_CREDENTIALS,
         ]);
 
         // Verify credentials WERE saved in scan_settings!
@@ -467,6 +469,259 @@ class GrowwCredentialsTest extends TestCase
             $scan = app(\App\Services\StockScanner\StockScanOrchestrator::class)->execute('cron');
             $this->assertSame('blocked', $scan->scan_status);
             $this->assertSame('INVALID', $scan->market_direction);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_save_api_rejects_missing_api_key_or_secret_with_missing_credentials_category(): void
+    {
+        $admin = User::create([
+            'name' => 'Admin User',
+            'email' => 'admin@example.com',
+            'password' => Hash::make('password'),
+            'is_admin' => true,
+        ]);
+
+        // 1. Missing API key (secret only)
+        $resNoKey = $this->actingAs($admin)->postJson('/settings/groww/credentials', [
+            'groww_api_key' => '   ',
+            'groww_api_secret' => 'JBSWY3DPEHPK3PXP',
+        ]);
+        $resNoKey->assertStatus(422)->assertJson([
+            'success' => false,
+            'credentials_saved' => true,
+            'error_category' => \App\Services\MarketData\GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
+        ]);
+
+        // 2. Missing API secret (key only on clean DB)
+        ScanSetting::where('key', 'groww_api_secret')->delete();
+        $resNoSecret = $this->actingAs($admin)->postJson('/settings/groww/credentials', [
+            'groww_api_key' => 'fresh_only_key_123',
+            'groww_api_secret' => '',
+        ]);
+        $resNoSecret->assertStatus(422)->assertJson([
+            'success' => false,
+            'credentials_saved' => true,
+            'error_category' => \App\Services\MarketData\GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
+        ]);
+    }
+
+    public function test_credentials_saved_then_read_by_refresh_job_after_earlier_http_400_and_stale_cache(): void
+    {
+        config(['queue.default' => 'database', 'cache.default' => 'database']);
+        config([
+            'services.groww.api_key' => 'stale_cached_env_key',
+            'services.groww.api_secret' => 'stale_cached_env_secret',
+            'services.groww.access_token' => 'stale_cached_env_token',
+        ]);
+
+        $nowIst = Carbon::parse('2026-12-21 09:05:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+
+        try {
+            $admin = User::create([
+                'name' => 'Admin User',
+                'email' => 'admin@example.com',
+                'password' => Hash::make('password'),
+                'is_admin' => true,
+            ]);
+
+            $seenAuthHeaders = [];
+            Http::fake(function ($request) use (&$seenAuthHeaders) {
+                $url = $request->url();
+                if (str_contains($url, '/v1/token/api/access')) {
+                    $auth = $request->header('Authorization')[0] ?? '';
+                    $seenAuthHeaders[] = $auth;
+
+                    if ($auth === 'Bearer bad_old_key_400') {
+                        return Http::response(['message' => 'Invalid credentials'], 400);
+                    }
+                    if ($auth === 'Bearer updated_valid_key_200') {
+                        return Http::response(['token' => 'new_valid_bearer_999'], 200);
+                    }
+
+                    return Http::response(['message' => 'Unexpected stale env credential used!'], 400);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => [
+                        'last_price' => 2500.0,
+                        'day_change' => 20.0,
+                        'day_change_perc' => 0.81,
+                        'last_trade_time' => Carbon::now('Asia/Kolkata')->timestamp,
+                    ],
+                ], 200);
+            });
+
+            // 1. Seed bad/expired credentials + stale cached marker; first 09:05 job fails with HTTP 400 Invalid credentials
+            GrowwMarketDataProvider::saveCredentials('expired_tok', '  bad_old_key_400  ', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-18 09:05:00');
+            \Illuminate\Support\Facades\Cache::put(\App\Services\MarketData\GrowwCredentialService::CACHE_KEY_CREDENTIALS_STATE, ['api_key' => 'stale_cache'], 600);
+
+            dispatch(new \App\Jobs\Intraday\RefreshGrowwTokenJob('2026-12-21'));
+            $rawPayload = (string) \Illuminate\Support\Facades\DB::table('jobs')->value('payload');
+            // Queued job payload MUST NOT embed any credentials or tokens
+            $this->assertStringNotContainsString('bad_old_key_400', $rawPayload);
+            $this->assertStringNotContainsString('JBSWY3DPEHPK3PXP', $rawPayload);
+            $this->assertStringNotContainsString('expired_tok', $rawPayload);
+
+            \Illuminate\Support\Facades\DB::table('jobs')->update(['available_at' => Carbon::now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', ['connection' => 'database', '--queue' => 'intraday', '--once' => true, '--tries' => 3, '--timeout' => 60])->assertSuccessful();
+
+            $failedLog = \App\Models\IntradayAutomationLog::where('job_type', 'GROWW_TOKEN_REFRESH')->latest('id')->firstOrFail();
+            $this->assertSame('FAILED', $failedLog->status);
+            $this->assertSame(\App\Services\MarketData\GrowwCredentialService::ERROR_INVALID_CREDENTIALS, $failedLog->payload['error_category'] ?? null);
+            $this->assertSame(0, \Illuminate\Support\Facades\DB::table('jobs')->count(), 'HTTP 400 Invalid credentials must not retry indefinitely.');
+
+            // 2. User opens Settings and saves valid new API Key + Secret -> cache invalidated, token generated, probe CONNECTED
+            $saveRes = $this->actingAs($admin)->postJson('/settings/groww/credentials', [
+                'groww_api_key' => "  updated_valid_key_200\n",
+                'groww_api_secret' => ' JBSWY3DPEHPK3PXP ',
+                'test_now' => true,
+            ]);
+            $saveRes->assertStatus(200)->assertJson([
+                'success' => true,
+                'credentials_saved' => true,
+                'status' => 'CONNECTED',
+            ]);
+            $this->assertNull(\Illuminate\Support\Facades\Cache::get(\App\Services\MarketData\GrowwCredentialService::CACHE_KEY_CREDENTIALS_STATE));
+
+            // 3. Subsequent scheduled job reads persisted credentials immediately without using stale config or cached token
+            ScanSetting::set('groww_last_token_update', '2026-12-20 09:05:00');
+            $longLivedProvider = new GrowwMarketDataProvider();
+            $longLivedProvider->setAccessToken(''); // Simulate stale/cleared in-memory token before refreshCredentialsFromStore()
+
+            (new \App\Jobs\Intraday\RefreshGrowwTokenJob('2026-12-21'))->handle(
+                $longLivedProvider,
+                app(\App\Services\StockScanner\ScannerLogger::class)
+            );
+
+            $this->assertSame('new_valid_bearer_999', ScanSetting::getEncrypted('groww_access_token'));
+            $this->assertNotContains('Bearer stale_cached_env_key', $seenAuthHeaders);
+
+            // 4. Logs record credential availability/source cleanly and never leak actual key, secret, or bearer token
+            $allLogsText = json_encode(\App\Models\ScannerExecutionLog::all(['message', 'request_payload', 'response_payload', 'processing_summary'])->toArray());
+            $this->assertStringContainsString('Evaluated Groww credential availability', $allLogsText);
+            $this->assertStringContainsString('key=present(db), secret=present(db)', $allLogsText);
+            $this->assertStringNotContainsString('updated_valid_key_200', $allLogsText);
+            $this->assertStringNotContainsString('JBSWY3DPEHPK3PXP', $allLogsText);
+            $this->assertStringNotContainsString('new_valid_bearer_999', $allLogsText);
+
+            // 5. Corrupted/undecryptable DB ciphertext must NOT silently fall back to config('services.groww.*')
+            ScanSetting::where('key', 'groww_api_key')->update(['value' => 'not_valid_laravel_ciphertext']);
+            $corruptedCreds = app(\App\Services\MarketData\GrowwCredentialService::class)->resolveCredentials();
+            $this->assertTrue($corruptedCreds['db_decryption_error']);
+            $this->assertNull($corruptedCreds['api_key']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_generate_groww_token_endpoint_saves_and_uses_submitted_credentials_when_provided(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-21 09:09:00', 'Asia/Kolkata'));
+
+        try {
+            $admin = User::create([
+                'name' => 'Admin User',
+                'email' => 'admin@example.com',
+                'password' => Hash::make('password'),
+                'is_admin' => true,
+            ]);
+
+            // Old stale DB credentials already saved
+            GrowwMarketDataProvider::saveCredentials('old_token', 'stale_old_key', 'OLDSECRETOLDSECRET');
+
+            $seenAuthHeaders = [];
+            Http::fake(function ($request) use (&$seenAuthHeaders) {
+                $url = $request->url();
+                if (str_contains($url, '/v1/token/api/access')) {
+                    $seenAuthHeaders[] = $request->header('Authorization')[0] ?? '';
+                    if (($request->header('Authorization')[0] ?? '') !== 'Bearer fresh_ui_key_300') {
+                        return Http::response(['message' => 'Invalid credentials'], 400);
+                    }
+
+                    return Http::response(['token' => 'fresh_ui_bearer_300'], 200);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => [
+                        'last_price' => 2955.0,
+                        'day_change' => 15.0,
+                        'day_change_perc' => 0.51,
+                        'last_trade_time' => time(),
+                    ],
+                ], 200);
+            });
+
+            $response = $this->actingAs($admin)->postJson('/settings/groww/generate-token', [
+                'groww_api_key' => "  fresh_ui_key_300 \n",
+                'groww_api_secret' => ' JBSWY3DPEHPK3PXP ',
+            ]);
+
+            $response->assertStatus(200)->assertJson([
+                'success' => true,
+                'status' => 'CONNECTED',
+                'token' => 'fresh_ui_bearer_300',
+            ]);
+
+            $this->assertSame('fresh_ui_key_300', ScanSetting::getEncrypted('groww_api_key'));
+            $this->assertSame('JBSWY3DPEHPK3PXP', ScanSetting::getEncrypted('groww_api_secret'));
+            $this->assertSame('fresh_ui_bearer_300', ScanSetting::getEncrypted('groww_access_token'));
+            $this->assertSame(['Bearer fresh_ui_key_300'], $seenAuthHeaders);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_check_token_status_auto_renews_revoked_token_on_same_day_when_keys_exist(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-21 09:16:00', 'Asia/Kolkata'));
+
+        try {
+            // Same-day token timestamp (> 06:00 IST), previously marked AUTH_REQUIRED after 401
+            GrowwMarketDataProvider::saveCredentials('revoked_same_day_token', 'valid_totp_key', 'JBSWY3DPEHPK3PXP');
+            ScanSetting::set('groww_last_token_update', '2026-12-21 09:05:00');
+
+            $quoteCall = 0;
+            Http::fake(function ($request) use (&$quoteCall) {
+                $url = $request->url();
+                if (str_contains($url, '/v1/token/api/access')) {
+                    return Http::response(['token' => 'renewed_after_401_token'], 200);
+                }
+
+                $quoteCall++;
+                if ($quoteCall === 1) {
+                    return Http::response(['status' => 'FAILURE', 'message' => 'Token expired or revoked'], 401);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => ['last_price' => 2960.0, 'day_change' => 20.0, 'day_change_perc' => 0.68],
+                ], 200);
+            });
+
+            $provider = new GrowwMarketDataProvider();
+
+            // 1. Live quote gets 401 -> marks groww_last_connection_status = AUTH_REQUIRED
+            $firstQuote = $provider->getQuote('RELIANCE');
+            $this->assertFalse($firstQuote['success']);
+            $this->assertSame('AUTH_REQUIRED', $firstQuote['status']);
+            $this->assertSame('AUTH_REQUIRED', ScanSetting::get('groww_last_connection_status'));
+
+            // 2. Next checkTokenStatus() sees AUTH_REQUIRED + stored keys and renews via TOTP lock
+            $status = $provider->checkTokenStatus();
+            $this->assertTrue($status['valid']);
+            $this->assertSame('VALID', $status['status']);
+            $this->assertSame('renewed_after_401_token', ScanSetting::getEncrypted('groww_access_token'));
+            $this->assertSame('CONNECTED', ScanSetting::get('groww_last_connection_status'));
+
+            // 3. Subsequent quote succeeds with renewed token
+            $secondQuote = $provider->getQuote('RELIANCE');
+            $this->assertTrue($secondQuote['success']);
         } finally {
             Carbon::setTestNow();
         }

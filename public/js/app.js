@@ -313,13 +313,24 @@ document.addEventListener('DOMContentLoaded', function () {
                 ? document.querySelector('meta[name="csrf-token"]').getAttribute('content')
                 : '';
 
+            var keyInput = document.getElementById('dash_groww_key');
+            var secretInput = document.getElementById('dash_groww_secret');
+            var payload = {};
+            if (keyInput && keyInput.value && keyInput.value.trim() !== '') {
+                payload.groww_api_key = keyInput.value.trim();
+            }
+            if (secretInput && secretInput.value && secretInput.value.trim() !== '') {
+                payload.groww_api_secret = secretInput.value.trim();
+            }
+
             fetch('/settings/groww/generate-token', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'Accept': 'application/json',
                     'X-CSRF-TOKEN': csrfToken
-                }
+                },
+                body: JSON.stringify(payload)
             })
             .then(function (res) { return res.json(); })
             .then(function (data) {
@@ -415,13 +426,24 @@ document.addEventListener('DOMContentLoaded', function () {
                 ? document.querySelector('meta[name="csrf-token"]').getAttribute('content')
                 : '';
 
+            var keyInput = document.getElementById('groww_api_key');
+            var secretInput = document.getElementById('groww_api_secret');
+            var payload = {};
+            if (keyInput && keyInput.value && keyInput.value.trim() !== '') {
+                payload.groww_api_key = keyInput.value.trim();
+            }
+            if (secretInput && secretInput.value && secretInput.value.trim() !== '') {
+                payload.groww_api_secret = secretInput.value.trim();
+            }
+
             fetch('/settings/groww/generate-token', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'Accept': 'application/json',
                     'X-CSRF-TOKEN': csrfToken
-                }
+                },
+                body: JSON.stringify(payload)
             })
             .then(function (res) { return res.json(); })
             .then(function (data) {

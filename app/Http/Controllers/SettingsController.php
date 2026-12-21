@@ -6,6 +6,7 @@ use App\Models\MarketHoliday;
 use App\Models\MarketUniverse;
 use App\Models\ScanSetting;
 use App\Models\Sector;
+use App\Services\MarketData\GrowwCredentialService;
 use App\Services\MarketData\GrowwMarketDataProvider;
 use App\Services\MarketData\IndexMappingService;
 use App\Services\MarketData\UniverseManager;
@@ -173,11 +174,10 @@ class SettingsController extends Controller
             }
         }
 
-        // Handle Groww access token encryption
-        if (!empty($data['groww_access_token'])) {
-            ScanSetting::setEncrypted('groww_access_token', $data['groww_access_token'], 'market_data');
-            ScanSetting::set('groww_last_token_update', Carbon::now('Asia/Kolkata')->toDateTimeString(), 'market_data');
-            ScanSetting::set('groww_last_connection_status', 'TOKEN_UPDATED', 'market_data');
+        // Handle Groww access token encryption through shared credential service
+        if (!empty($data['groww_access_token']) && trim($data['groww_access_token']) !== '') {
+            app(GrowwCredentialService::class)->saveCredentials($data['groww_access_token'], null, null);
+            $this->provider->refreshCredentialsFromStore();
         }
 
         // Update Sectors enable/disable and provider index mappings
@@ -199,7 +199,7 @@ class SettingsController extends Controller
      * Dedicated, quick endpoint to set and verify Groww API credentials.
      * Easily supports saving API Key & Secret Token only, and auto-generating the access token.
      */
-    public function saveGrowwCredentials(Request $request): JsonResponse|RedirectResponse
+    public function saveGrowwCredentials(Request $request, GrowwCredentialService $credentialService): JsonResponse|RedirectResponse
     {
         $data = $request->validate([
             'groww_access_token' => ['nullable', 'string'],
@@ -208,67 +208,112 @@ class SettingsController extends Controller
             'test_now' => ['nullable'],
         ]);
 
-        $submittedToken = !empty($data['groww_access_token']) ? trim($data['groww_access_token']) : null;
-        $submittedKey = !empty($data['groww_api_key']) ? trim($data['groww_api_key']) : null;
-        $submittedSecret = !empty($data['groww_api_secret']) ? trim($data['groww_api_secret']) : null;
+        $submittedToken = isset($data['groww_access_token']) && trim($data['groww_access_token']) !== '' ? trim($data['groww_access_token']) : null;
+        $submittedKey = isset($data['groww_api_key']) && trim($data['groww_api_key']) !== '' ? trim($data['groww_api_key']) : null;
+        $submittedSecret = isset($data['groww_api_secret']) && trim($data['groww_api_secret']) !== '' ? trim($data['groww_api_secret']) : null;
 
-        // Preserve existing stored key/secret if not passed in this submission
-        $effectiveKey = $submittedKey ?? ScanSetting::getEncrypted('groww_api_key');
-        $effectiveSecret = $submittedSecret ?? ScanSetting::getEncrypted('groww_api_secret');
+        $existingCreds = $credentialService->resolveCredentials();
+        $effectiveKey = $submittedKey ?? $existingCreds['api_key'];
+        $effectiveSecret = $submittedSecret ?? $existingCreds['api_secret'];
 
         if (empty($submittedToken) && empty($effectiveKey) && empty($effectiveSecret)) {
             if ($request->expectsJson()) {
                 return response()->json([
                     'success' => false,
+                    'credentials_saved' => false,
+                    'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
                     'message' => 'Please provide your Groww API Key and Secret Token (or Bearer token) to save.',
                 ], 422);
             }
             return back()->with('error', 'Please provide Groww credentials to save.');
         }
 
-        // Save credentials encrypted in MySQL scan_settings
-        GrowwMarketDataProvider::saveCredentials(
-            $submittedToken,
-            $effectiveKey,
-            $effectiveSecret
-        );
+        // Save trimmed credentials encrypted in scan_settings and invalidate credential caches
+        $credentialService->saveCredentials($submittedToken, $effectiveKey, $effectiveSecret);
+        $this->provider->refreshCredentialsFromStore();
 
-        $provider = new GrowwMarketDataProvider();
         $tokenExchangeResult = null;
 
-        // If user provided or has Key & Secret, and no explicit direct token was entered, attempt exchange
-        if (empty($submittedToken) && !empty($effectiveKey) && !empty($effectiveSecret)) {
-            $tokenExchangeResult = $provider->generateAccessTokenFromCredentials(
+        // If no direct Bearer token was provided, require BOTH API Key and Secret Token to generate one
+        if (empty($submittedToken)) {
+            if (empty($effectiveKey) || empty($effectiveSecret)) {
+                $missingMsg = empty($effectiveKey)
+                    ? 'API Secret was saved, but Groww API Key is missing. Both Key and Secret are required for automatic token generation.'
+                    : 'API Key was saved, but Groww API Secret Token is missing. Both Key and Secret are required for automatic token generation.';
+
+                if ($request->expectsJson()) {
+                    return response()->json([
+                        'success' => false,
+                        'credentials_saved' => true,
+                        'error_category' => GrowwCredentialService::ERROR_MISSING_CREDENTIALS,
+                        'status' => 'AUTH_REQUIRED',
+                        'message' => $missingMsg,
+                    ], 422);
+                }
+                return back()->with('error', $missingMsg);
+            }
+
+            $tokenExchangeResult = $this->provider->generateAccessTokenFromCredentials(
                 $effectiveKey,
                 $effectiveSecret
             );
+
+            if (empty($tokenExchangeResult['success'])) {
+                $errCat = $tokenExchangeResult['error_category'] ?? GrowwCredentialService::ERROR_AUTH_ENDPOINT;
+                $errMsg = 'Credentials were saved in database, but token generation failed (' . $errCat . '): ' . ($tokenExchangeResult['message'] ?? 'Authentication failed.');
+
+                if ($request->expectsJson()) {
+                    return response()->json([
+                        'success' => false,
+                        'credentials_saved' => true,
+                        'error_category' => $errCat,
+                        'status' => $tokenExchangeResult['status'] ?? 'AUTH_REQUIRED',
+                        'message' => $errMsg,
+                        'token_exchange' => $tokenExchangeResult,
+                    ], 422);
+                }
+                return back()->with('error', $errMsg);
+            }
         }
 
         $testResult = null;
         if ($request->boolean('test_now', true)) {
-            $testResult = $provider->testConnection();
+            $testResult = $this->provider->testConnection();
+            if (empty($testResult['success'])) {
+                $status = ScanSetting::get('groww_last_connection_status', 'AUTH_REQUIRED');
+                $probeMsg = 'Credentials saved, but live Groww verification failed: ' . ($testResult['message'] ?? 'Check credentials validity.');
+
+                if ($request->expectsJson()) {
+                    return response()->json([
+                        'success' => false,
+                        'credentials_saved' => true,
+                        'error_category' => $testResult['status'] ?? GrowwCredentialService::ERROR_AUTH_ENDPOINT,
+                        'status' => $status,
+                        'message' => $probeMsg,
+                        'token_exchange' => $tokenExchangeResult,
+                        'test_result' => $testResult,
+                    ], 422);
+                }
+                return back()->with('error', $probeMsg);
+            }
         }
 
         $status = ScanSetting::get('groww_last_connection_status', 'TOKEN_UPDATED');
         $msg = 'Groww API credentials saved successfully in database.';
 
-        if ($tokenExchangeResult) {
-            if ($tokenExchangeResult['success']) {
-                $msg .= ' Access token generated automatically from API Key & Secret.';
-            } else {
-                $msg .= ' Note: ' . ($tokenExchangeResult['message'] ?? 'Token exchange pending');
-            }
+        if ($tokenExchangeResult && $tokenExchangeResult['success']) {
+            $msg .= ' Access token generated automatically from API Key & Secret.';
         }
 
         if ($testResult && $testResult['success']) {
             $msg .= ' Connection probe verified: CONNECTED.';
-        } elseif ($testResult && !$testResult['success']) {
-            $msg .= ' Probe: ' . ($testResult['message'] ?? 'Check credentials validity');
         }
 
         if ($request->expectsJson()) {
             return response()->json([
                 'success' => true,
+                'credentials_saved' => true,
+                'error_category' => null,
                 'message' => $msg,
                 'status' => $status,
                 'token_exchange' => $tokenExchangeResult,
@@ -280,10 +325,33 @@ class SettingsController extends Controller
     }
 
     /**
-     * Programmatically generate / refresh Groww access token from saved API Key and Secret.
+     * Programmatically generate / refresh Groww access token from optional submitted
+     * or saved API Key and Secret.
      */
-    public function generateGrowwToken(): JsonResponse
+    public function generateGrowwToken(Request $request, GrowwCredentialService $credentialService): JsonResponse
     {
+        $data = $request->validate([
+            'groww_api_key' => ['nullable', 'string'],
+            'groww_api_secret' => ['nullable', 'string'],
+        ]);
+
+        $submittedKey = isset($data['groww_api_key']) && trim($data['groww_api_key']) !== ''
+            ? trim($data['groww_api_key'])
+            : null;
+        $submittedSecret = isset($data['groww_api_secret']) && trim($data['groww_api_secret']) !== ''
+            ? trim($data['groww_api_secret'])
+            : null;
+
+        if ($submittedKey !== null || $submittedSecret !== null) {
+            $existing = $credentialService->resolveCredentials();
+            $credentialService->saveCredentials(
+                null,
+                $submittedKey ?? $existing['api_key'],
+                $submittedSecret ?? $existing['api_secret']
+            );
+        }
+
+        $this->provider->refreshCredentialsFromStore();
         $result = $this->provider->generateAccessTokenFromCredentials();
         if ($result['success']) {
             $probe = $this->provider->testConnection();

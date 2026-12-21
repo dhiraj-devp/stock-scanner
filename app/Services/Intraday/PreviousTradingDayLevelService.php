@@ -225,6 +225,26 @@ class PreviousTradingDayLevelService
                     $heartbeat();
                 }
                 if (!$res['success']) {
+                    if (($res['status'] ?? '') === 'AUTH_REQUIRED') {
+                        $errors[$symbol] = $res['message'];
+                        $missing[] = $symbol;
+                        $this->logger->warning('AUTH', "Stopping previous-day sync immediately on AUTH_REQUIRED for {$symbol}: {$res['message']}", [
+                            'stage' => 'INTRADAY_PREV_DAY_LEVELS',
+                            'summary' => ['trading_date' => $tradingDate, 'symbol' => $symbol],
+                        ]);
+
+                        return [
+                            'completed' => false,
+                            'stop_reason' => 'AUTH_REQUIRED',
+                            'cooldown_remaining_seconds' => 0.0,
+                            'total' => count($targetSymbols),
+                            'stored' => $stored,
+                            'skipped_existing' => $skippedExisting,
+                            'missing' => $missing,
+                            'errors' => $errors,
+                        ];
+                    }
+
                     if ($budgetMode && ($res['status'] ?? '') === 'RATE_LIMITED') {
                         $cooldownRem = max(1.0, $this->provider->getCooldownRemainingSeconds());
 
@@ -316,6 +336,12 @@ class PreviousTradingDayLevelService
                 : MarketHoliday::isHoliday($candleDateStr);
 
             if ($candleDate->isWeekend() || $isHoliday) {
+                continue;
+            }
+
+            $high = (float) ($candle['high'] ?? 0.0);
+            $low = (float) ($candle['low'] ?? 0.0);
+            if ($high <= 0.0 || $low <= 0.0 || $high < $low) {
                 continue;
             }
 

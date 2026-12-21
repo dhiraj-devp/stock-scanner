@@ -66,6 +66,8 @@ class FinalizeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
 
     public function handle(IntradaySessionManager $sessionManager, IntradaySessionFinalizer $finalizer): void
     {
+        $jobStartedAt = microtime(true);
+
         if ($this->job !== null && IntradaySessionManager::isInitializationLockHeld($this->tradingDate)) {
             $this->release(15);
             return;
@@ -91,8 +93,36 @@ class FinalizeIntradaySessionJob implements ShouldQueue, ShouldBeUnique
                 : null;
 
             $result = $heartbeat !== null
-                ? $finalizer->finalize($session, null, null, $heartbeat)
-                : $finalizer->finalize($session);
+                ? $finalizer->finalize($session, null, null, $heartbeat, (float) $this->timeout, 15.0, 75.0, null, $jobStartedAt)
+                : $finalizer->finalize($session, null, null, null, (float) $this->timeout, 15.0, 75.0, null, $jobStartedAt);
+
+            if (($result['status'] ?? '') === 'PAUSED') {
+                if (($result['stop_reason'] ?? '') === 'AUTH_REQUIRED') {
+                    throw new \RuntimeException('Groww authentication required during session finalization.');
+                }
+
+                $cooldownRem = (float) ($result['cooldown_remaining_seconds'] ?? 0.0);
+                $delay = ($result['stop_reason'] ?? '') === 'RATE_LIMITED'
+                    ? max(2, min(120, (int) ceil($cooldownRem) + 1))
+                    : 2;
+
+                $log->update([
+                    'status' => 'RETRYING',
+                    'completed_at' => Carbon::now('Asia/Kolkata'),
+                    'error_message' => "Finalization paused ({$result['stop_reason']}); releasing for resume in {$delay}s.",
+                    'payload' => [
+                        'stop_reason' => $result['stop_reason'] ?? null,
+                        'cooldown_remaining_seconds' => $cooldownRem,
+                    ],
+                ]);
+
+                if ($this->job !== null) {
+                    $this->release($delay);
+                }
+
+                return;
+            }
+
             $log->update([
                 'status' => $result['status'] === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',
                 'completed_at' => Carbon::now('Asia/Kolkata'),

@@ -22,7 +22,12 @@ class IntradaySessionFinalizer
         IntradayTradingSession $session,
         ?array $injectedCandles = null,
         ?array $injectedDailyCandles = null,
-        ?callable $heartbeat = null
+        ?callable $heartbeat = null,
+        ?float $hardTimeoutSeconds = null,
+        float $safetyMarginSeconds = 15.0,
+        ?float $softBudgetSeconds = null,
+        ?callable $clockSeconds = null,
+        ?float $startedAtSeconds = null
     ): array {
         if ($heartbeat !== null) {
             $heartbeat();
@@ -39,10 +44,33 @@ class IntradaySessionFinalizer
         $cutoffIst = Carbon::parse($tradingDate . ' 11:00:00', 'Asia/Kolkata');
 
         // Run final cycle pinned at exactly 11:00:00 IST
-        $cycleResult = $this->processor->processCycle($session, $cutoffIst, $injectedCandles, $injectedDailyCandles, $heartbeat);
+        $cycleResult = ($hardTimeoutSeconds !== null || $softBudgetSeconds !== null || $clockSeconds !== null || $startedAtSeconds !== null)
+            ? $this->processor->processCycle(
+                $session,
+                $cutoffIst,
+                $injectedCandles,
+                $injectedDailyCandles,
+                $heartbeat,
+                $hardTimeoutSeconds,
+                $safetyMarginSeconds,
+                $softBudgetSeconds,
+                $clockSeconds,
+                $startedAtSeconds
+            )
+            : $this->processor->processCycle($session, $cutoffIst, $injectedCandles, $injectedDailyCandles, $heartbeat);
 
         if ($heartbeat !== null) {
             $heartbeat();
+        }
+
+        if (($cycleResult['status'] ?? '') === 'PAUSED') {
+            return [
+                'status' => 'PAUSED',
+                'stop_reason' => $cycleResult['stop_reason'] ?? 'PAUSED',
+                'cooldown_remaining_seconds' => (float) ($cycleResult['cooldown_remaining_seconds'] ?? 0.0),
+                'cycle' => $cycleResult,
+                'message' => "Finalization paused ({$cycleResult['stop_reason']}) before 11:00 AM candles completed.",
+            ];
         }
 
         $session->refresh();

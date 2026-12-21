@@ -4,6 +4,7 @@ namespace App\Services\Intraday;
 
 use App\Models\IntradayPreviousDayLevel;
 use App\Models\IntradayTradingSession;
+use App\Services\MarketData\MarketDataService;
 use Carbon\Carbon;
 
 class IntradaySignalProcessor
@@ -11,6 +12,7 @@ class IntradaySignalProcessor
     protected IntradaySessionManager $sessionManager;
     protected PreviousTradingDayLevelService $levelService;
     protected IntradayCandleService $candleService;
+    protected MarketDataService $marketDataService;
     protected IntradayStrategy1FirstCandleBreakout $strategy1;
     protected IntradayStrategy2InsideCandle $strategy2;
     protected IntradayStrategy3VolumeReversal $strategy3;
@@ -23,11 +25,13 @@ class IntradaySignalProcessor
         ?IntradayStrategy1FirstCandleBreakout $strategy1 = null,
         ?IntradayStrategy2InsideCandle $strategy2 = null,
         ?IntradayStrategy3VolumeReversal $strategy3 = null,
-        ?IntradayStockMatchingService $matchingService = null
+        ?IntradayStockMatchingService $matchingService = null,
+        ?MarketDataService $marketDataService = null
     ) {
         $this->sessionManager = $sessionManager ?? app(IntradaySessionManager::class);
         $this->levelService = $levelService ?? app(PreviousTradingDayLevelService::class);
         $this->candleService = $candleService ?? app(IntradayCandleService::class);
+        $this->marketDataService = $marketDataService ?? app(MarketDataService::class);
         $this->strategy1 = $strategy1 ?? app(IntradayStrategy1FirstCandleBreakout::class);
         $this->strategy2 = $strategy2 ?? app(IntradayStrategy2InsideCandle::class);
         $this->strategy3 = $strategy3 ?? app(IntradayStrategy3VolumeReversal::class);
@@ -114,23 +118,29 @@ class IntradaySignalProcessor
 
         $time0925 = Carbon::parse($tradingDate . ' 09:25:00', 'Asia/Kolkata');
         $time0935 = Carbon::parse($tradingDate . ' 09:35:00', 'Asia/Kolkata');
+        $cutoffAt = Carbon::parse($tradingDate . ' 11:00:00', 'Asia/Kolkata');
+        $snapshotCutoff = $nowIst->lt($cutoffAt) ? $nowIst->copy() : $cutoffAt->copy();
+
+        $snapshot = $this->marketDataService->loadIntradaySessionSnapshot($tradingDate, $snapshotCutoff);
+        $sharedCandles = $snapshot['candles_by_symbol'];
+        $sharedPrevLevels = $snapshot['prev_levels_by_symbol'];
 
         $openingWindowIncomplete = !empty($candleResult['errors'])
             || (array_key_exists('opening_window_complete', $candleResult) && !$candleResult['opening_window_complete']);
 
         // Strategy 1 evaluates after 09:20-09:25 closes, staying WAITING if 09:15-09:25 collection is incomplete
         if ($nowIst->gte($time0925)) {
-            $s1Result = $this->strategy1->evaluateSession($session, $nowIst, $heartbeat, $openingWindowIncomplete);
+            $s1Result = $this->strategy1->evaluateSession($session, $nowIst, $heartbeat, $openingWindowIncomplete, $sharedCandles, $sharedPrevLevels);
         }
 
         // Strategy 2 evaluates every completed 5-min candle from 09:20-09:25 until 11:00
         if ($nowIst->gte($time0925)) {
-            $s2Result = $this->strategy2->evaluateSession($session, $nowIst, $heartbeat);
+            $s2Result = $this->strategy2->evaluateSession($session, $nowIst, $heartbeat, $sharedCandles, $sharedPrevLevels);
         }
 
         // Strategy 3 starts monitoring at 09:30 (first candle 09:30-09:35 completes at 09:35)
         if ($nowIst->gte($time0935)) {
-            $s3Result = $this->strategy3->evaluateSession($session, $nowIst, $heartbeat);
+            $s3Result = $this->strategy3->evaluateSession($session, $nowIst, $heartbeat, $sharedCandles, $sharedPrevLevels);
         }
 
         // Match qualifying signals against immutable 09:30 final snapshot (when created)

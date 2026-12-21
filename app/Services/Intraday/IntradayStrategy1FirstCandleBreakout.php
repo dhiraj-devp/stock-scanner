@@ -7,6 +7,7 @@ use App\Models\IntradayPreviousDayLevel;
 use App\Models\IntradaySignal;
 use App\Models\IntradayTradingSession;
 use App\Models\ScanSetting;
+use App\Services\MarketData\MarketDataService;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -43,7 +44,9 @@ class IntradayStrategy1FirstCandleBreakout
         IntradayTradingSession $session,
         ?Carbon $asOfIst = null,
         ?callable $heartbeat = null,
-        bool $collectionIncomplete = false
+        bool $collectionIncomplete = false,
+        ?Collection $preloadedCandlesBySymbol = null,
+        ?Collection $preloadedPrevLevelsBySymbol = null
     ): array
     {
         if ($heartbeat !== null) {
@@ -101,16 +104,14 @@ class IntradayStrategy1FirstCandleBreakout
             ];
         }
 
-        $candlesBySymbol = IntradayCandle::where('trading_date', $tradingDate)
-            ->where('is_complete', true)
-            ->where('candle_start_at', '<=', $secondStart->copy()->timezone(config('app.timezone', 'UTC'))->format('Y-m-d H:i:s'))
-            ->orderBy('candle_start_at')
-            ->get()
-            ->groupBy('symbol');
-
-        $prevLevelsBySymbol = IntradayPreviousDayLevel::where('trading_date', $tradingDate)
-            ->get()
-            ->keyBy('symbol');
+        if ($preloadedCandlesBySymbol !== null && $preloadedPrevLevelsBySymbol !== null) {
+            $candlesBySymbol = $preloadedCandlesBySymbol;
+            $prevLevelsBySymbol = $preloadedPrevLevelsBySymbol;
+        } else {
+            $snapshot = app(MarketDataService::class)->loadIntradaySessionSnapshot($tradingDate, $secondEnd);
+            $candlesBySymbol = $snapshot['candles_by_symbol'];
+            $prevLevelsBySymbol = $snapshot['prev_levels_by_symbol'];
+        }
 
         $signalsCreated = 0;
         $evaluated = 0;
@@ -135,6 +136,10 @@ class IntradayStrategy1FirstCandleBreakout
 
             /** @var IntradayCandle $secondCandle */
             $secondCandle = $eval['confirmation_candle'];
+            $prevLevelsForSymbol = $prevLevelsBySymbol->get($symbol);
+            $signalMeta = array_merge($eval['metadata'], [
+                'groww_audit' => $this->validator->buildGrowwAuditMetadata($secondCandle, $prevLevelsForSymbol),
+            ]);
 
             if ($heartbeat !== null) {
                 $heartbeat();
@@ -156,7 +161,7 @@ class IntradayStrategy1FirstCandleBreakout
                     'confirmation_high' => $secondCandle->high,
                     'confirmation_low' => $secondCandle->low,
                     'confirmation_volume' => $secondCandle->volume,
-                    'metadata' => $eval['metadata'],
+                    'metadata' => $signalMeta,
                 ]
             );
 

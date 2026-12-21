@@ -105,6 +105,10 @@ class ProcessIntradayCandlesAndStrategiesJob implements ShouldQueue
             );
 
             if (($result['status'] ?? '') === 'PAUSED') {
+                if (($result['stop_reason'] ?? '') === 'AUTH_REQUIRED') {
+                    throw new \RuntimeException('Groww authentication required during intraday candle/strategy cycle.');
+                }
+
                 $cooldownRem = (float) ($result['cooldown_remaining_seconds'] ?? 0.0);
                 $delay = ($result['stop_reason'] ?? '') === 'RATE_LIMITED'
                     ? max(2, min(120, (int) ceil($cooldownRem) + 1))

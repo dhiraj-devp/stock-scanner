@@ -6,6 +6,7 @@ use App\Models\IntradayCandle;
 use App\Models\IntradayPreviousDayLevel;
 use App\Models\IntradaySignal;
 use App\Models\IntradayTradingSession;
+use App\Services\MarketData\MarketDataService;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -24,7 +25,13 @@ class IntradayStrategy3VolumeReversal
      *
      * @return array{status: string, signals_created: int, total_signals: int, message: string}
      */
-    public function evaluateSession(IntradayTradingSession $session, ?Carbon $asOfIst = null, ?callable $heartbeat = null): array
+    public function evaluateSession(
+        IntradayTradingSession $session,
+        ?Carbon $asOfIst = null,
+        ?callable $heartbeat = null,
+        ?Collection $preloadedCandlesBySymbol = null,
+        ?Collection $preloadedPrevLevelsBySymbol = null
+    ): array
     {
         if ($heartbeat !== null) {
             $heartbeat();
@@ -59,16 +66,14 @@ class IntradayStrategy3VolumeReversal
 
         $effectiveCutoff = $nowIst->lt($cutoffAt) ? $nowIst->copy() : $cutoffAt->copy();
 
-        $candlesBySymbol = IntradayCandle::where('trading_date', $tradingDate)
-            ->where('is_complete', true)
-            ->where('candle_end_at', '<=', $effectiveCutoff->copy()->timezone(config('app.timezone', 'UTC'))->format('Y-m-d H:i:s'))
-            ->orderBy('candle_start_at')
-            ->get()
-            ->groupBy('symbol');
-
-        $prevLevelsBySymbol = IntradayPreviousDayLevel::where('trading_date', $tradingDate)
-            ->get()
-            ->keyBy('symbol');
+        if ($preloadedCandlesBySymbol !== null && $preloadedPrevLevelsBySymbol !== null) {
+            $candlesBySymbol = $preloadedCandlesBySymbol;
+            $prevLevelsBySymbol = $preloadedPrevLevelsBySymbol;
+        } else {
+            $snapshot = app(MarketDataService::class)->loadIntradaySessionSnapshot($tradingDate, $effectiveCutoff);
+            $candlesBySymbol = $snapshot['candles_by_symbol'];
+            $prevLevelsBySymbol = $snapshot['prev_levels_by_symbol'];
+        }
 
         $signalsCreated = 0;
 
@@ -104,7 +109,9 @@ class IntradayStrategy3VolumeReversal
                         'confirmation_low' => $confCandle->low,
                         'confirmation_volume' => $confCandle->volume,
                         'historical_min_volume' => $hit['historical_min_volume'],
-                        'metadata' => $hit['metadata'],
+                        'metadata' => array_merge($hit['metadata'], [
+                            'groww_audit' => $this->validator->buildGrowwAuditMetadata($confCandle, $prevLevels),
+                        ]),
                     ]
                 );
 

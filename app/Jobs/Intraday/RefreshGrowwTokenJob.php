@@ -59,6 +59,8 @@ class RefreshGrowwTokenJob implements ShouldQueue, ShouldBeUnique
         ]);
 
         try {
+            // Always clear any stale in-memory token state so latest persisted DB credentials are read
+            $provider->refreshCredentialsFromStore();
             $status = $provider->checkTokenStatus();
 
             if (!empty($status['valid'])) {
@@ -68,6 +70,7 @@ class RefreshGrowwTokenJob implements ShouldQueue, ShouldBeUnique
                     'error_message' => null,
                     'payload' => [
                         'auth_status' => $status['status'] ?? 'VALID',
+                        'error_category' => null,
                         'message' => (string) ($status['message'] ?? 'Token valid.'),
                     ],
                 ]);
@@ -78,11 +81,13 @@ class RefreshGrowwTokenJob implements ShouldQueue, ShouldBeUnique
                 (string) ($status['message'] ?? 'Groww token refresh failed.')
             );
             $isRetryable = !empty($status['retryable']);
+            $errorCategory = $status['error_category'] ?? null;
 
             $logger->warning('AUTH', "Proactive 09:05 Groww token refresh failed: {$safeMessage}", [
                 'stage' => 'TOKEN_REFRESH',
                 'summary' => [
                     'trading_date' => $this->tradingDate,
+                    'error_category' => $errorCategory,
                     'retryable' => $isRetryable,
                     'attempt' => $this->attempts(),
                 ],
@@ -93,6 +98,11 @@ class RefreshGrowwTokenJob implements ShouldQueue, ShouldBeUnique
                     'status' => 'RETRYING',
                     'completed_at' => Carbon::now('Asia/Kolkata'),
                     'error_message' => $safeMessage,
+                    'payload' => [
+                        'auth_status' => $status['status'] ?? 'AUTH_REQUIRED',
+                        'error_category' => $errorCategory,
+                        'retryable' => true,
+                    ],
                 ]);
                 throw new RuntimeException($safeMessage);
             }
@@ -103,6 +113,7 @@ class RefreshGrowwTokenJob implements ShouldQueue, ShouldBeUnique
                 'error_message' => $safeMessage,
                 'payload' => [
                     'auth_status' => $status['status'] ?? 'AUTH_REQUIRED',
+                    'error_category' => $errorCategory,
                     'retryable' => $isRetryable,
                 ],
             ]);

@@ -221,6 +221,7 @@ class IntradayCandleService
         $skippedExisting = 0;
         $skippedIncomplete = 0;
         $missingSymbols = [];
+        $delayedSymbols = [];
         $errors = [];
         $latestCandleEnd = null;
         $stoppedEarly = false;
@@ -292,6 +293,18 @@ class IntradayCandleService
                     $heartbeat();
                 }
                 if (!$res['success']) {
+                    if (($res['status'] ?? '') === 'AUTH_REQUIRED') {
+                        $errors[$symbol] = $res['message'];
+                        $missingSymbols[] = $symbol;
+                        $stoppedEarly = true;
+                        $stopReason = 'AUTH_REQUIRED';
+                        $this->logger->warning('AUTH', "Stopping 5-minute candle collection immediately on AUTH_REQUIRED for {$symbol}: {$res['message']}", [
+                            'stage' => 'INTRADAY_CANDLE_COLLECTION',
+                            'summary' => ['trading_date' => $tradingDate, 'symbol' => $symbol],
+                        ]);
+                        break;
+                    }
+
                     if ($budgetMode && ($res['status'] ?? '') === 'RATE_LIMITED') {
                         $stoppedEarly = true;
                         $stopReason = 'RATE_LIMITED';
@@ -307,6 +320,7 @@ class IntradayCandleService
             }
 
             $foundCompletedForSymbol = !empty($existingStartsBySymbol[$symbol]);
+            $symbolLatestEnd = null;
 
             foreach ($candles as $candle) {
                 $start = $candle['candle_start_at']->copy()->timezone('Asia/Kolkata');
@@ -320,13 +334,13 @@ class IntradayCandleService
                     continue;
                 }
 
-                // Strictly align to 5-minute grid (09:15, 09:20, ..., 10:55)
-                if (($start->minute % 5) !== 0 || $start->second !== 0) {
+                // Strictly align to 5-minute grid (09:15, 09:20, ..., 10:55) with exact 5-minute span
+                if (($start->minute % 5) !== 0 || $start->second !== 0 || ($end->getTimestamp() - $start->getTimestamp()) !== 300) {
                     continue;
                 }
 
                 // Do not evaluate or persist incomplete candles
-                if ($end->gt($effectiveEnd)) {
+                if ($end->gt($effectiveEnd) || $end->gt($nowIst)) {
                     $skippedIncomplete++;
                     continue;
                 }
@@ -334,6 +348,9 @@ class IntradayCandleService
                 $startTs = $start->getTimestamp();
                 if (isset($existingStartsBySymbol[$symbol][$startTs])) {
                     $foundCompletedForSymbol = true;
+                    if ($symbolLatestEnd === null || $end->gt($symbolLatestEnd)) {
+                        $symbolLatestEnd = $end->copy();
+                    }
                     if ($latestCandleEnd === null || $end->gt($latestCandleEnd)) {
                         $latestCandleEnd = $end->copy();
                     }
@@ -372,6 +389,9 @@ class IntradayCandleService
 
                 $existingStartsBySymbol[$symbol][$startTs] = true;
                 $foundCompletedForSymbol = true;
+                if ($symbolLatestEnd === null || $end->gt($symbolLatestEnd)) {
+                    $symbolLatestEnd = $end->copy();
+                }
                 if ($latestCandleEnd === null || $end->gt($latestCandleEnd)) {
                     $latestCandleEnd = $end->copy();
                 }
@@ -379,6 +399,8 @@ class IntradayCandleService
 
             if (!$foundCompletedForSymbol) {
                 $missingSymbols[] = $symbol;
+            } elseif (!isset($existingStartsBySymbol[$symbol][$latestExpectedEnd->copy()->subMinutes(5)->getTimestamp()])) {
+                $delayedSymbols[] = $symbol;
             }
         }
 
@@ -432,6 +454,7 @@ class IntradayCandleService
             'skipped_existing' => $skippedExisting,
             'skipped_incomplete' => $skippedIncomplete,
             'missing_symbols' => $missingSymbols,
+            'delayed_symbols' => $delayedSymbols,
             'errors' => $errors,
             'latest_candle_end' => $latestCandleEnd,
         ];

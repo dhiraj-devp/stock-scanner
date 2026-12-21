@@ -44,10 +44,10 @@ class IntradayCommonRuleValidator
             ];
         }
 
-        if ($prevLevels === null) {
+        if ($prevLevels === null || $prevLevels->previous_high <= 0 || $prevLevels->previous_low <= 0 || $prevLevels->previous_high < $prevLevels->previous_low) {
             return [
                 'passed' => false,
-                'reason' => 'Previous trading day High/Low levels are unavailable.',
+                'reason' => 'Previous trading day High/Low levels are unavailable or invalid.',
                 'first_candle' => null,
             ];
         }
@@ -109,8 +109,8 @@ class IntradayCommonRuleValidator
             }
         }
 
-        // D: Previous-day level touch restriction for every candle AFTER the first candle,
-        // up through and including the confirmation candle.
+        // D & E: Enforce previous-day level touch restriction for every completed candle strictly after the first candle
+        // up through and including the confirmation candle (without imposing artificial contiguity across strategies).
         $confStart = $confirmationCandle->candle_start_at->copy()->timezone('Asia/Kolkata');
         $prevHigh = (float) $prevLevels->previous_high;
         $prevLow = (float) $prevLevels->previous_low;
@@ -123,6 +123,22 @@ class IntradayCommonRuleValidator
             $cStart = $candle->candle_start_at->copy()->timezone('Asia/Kolkata');
             if ($cStart->lte($firstStart) || $cStart->gt($confStart)) {
                 continue;
+            }
+
+            if (
+                $candle->open <= 0
+                || $candle->high <= 0
+                || $candle->low <= 0
+                || $candle->close <= 0
+                || $candle->volume < 0
+                || $candle->high < max($candle->open, $candle->close)
+                || $candle->low > min($candle->open, $candle->close)
+            ) {
+                return [
+                    'passed' => false,
+                    'reason' => 'Invalid OHLCV candle values detected during common rule validation.',
+                    'first_candle' => $firstCandle,
+                ];
             }
 
             if ($candle->touchesLevel($prevHigh)) {
@@ -158,6 +174,25 @@ class IntradayCommonRuleValidator
             'passed' => true,
             'reason' => null,
             'first_candle' => $firstCandle,
+        ];
+    }
+
+    /**
+     * Build Groww source audit provenance stored on persisted signals.
+     *
+     * @return array<string, mixed>
+     */
+    public function buildGrowwAuditMetadata(IntradayCandle $candle, ?IntradayPreviousDayLevel $prevLevels): array
+    {
+        return [
+            'candle_id' => $candle->id,
+            'candle_source' => $candle->source ?: 'GROWW_HISTORICAL_5MIN',
+            'candle_start_at' => $candle->candle_start_at?->copy()->timezone('Asia/Kolkata')->toIso8601String(),
+            'candle_end_at' => $candle->candle_end_at?->copy()->timezone('Asia/Kolkata')->toIso8601String(),
+            'previous_day_level_id' => $prevLevels?->id,
+            'previous_day_source' => $prevLevels?->source ?: 'GROWW_HISTORICAL_1DAY',
+            'previous_trading_date' => $prevLevels?->previous_trading_date,
+            'previous_day_retrieved_at' => $prevLevels?->retrieved_at?->copy()->timezone('Asia/Kolkata')->toIso8601String(),
         ];
     }
 }
