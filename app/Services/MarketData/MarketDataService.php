@@ -1,3 +1,4 @@
+
 <?php
 
 namespace App\Services\MarketData;
@@ -78,6 +79,7 @@ class MarketDataService
             if ($sym === '' || isset($mapped[$sym])) {
                 continue;
             }
+
             $groww = trim((string) ($row->groww_symbol ?? ''));
             if ($groww !== '') {
                 $mapped[$sym] = $groww;
@@ -91,8 +93,7 @@ class MarketDataService
     }
 
     /**
-     * Resolve Groww's verified API groww_symbol from market_instruments (e.g., NSE-RELIANCE).
-     * Never fabricates unverified symbols when absent or inactive in market_instruments.
+     * Resolve Groww's verified API groww_symbol from market_instruments.
      */
     public function resolveGrowwSymbol(string $tradingSymbol, string $segment = 'CASH', string $exchange = 'NSE'): string
     {
@@ -100,13 +101,14 @@ class MarketDataService
     }
 
     /**
-     * Resolve a verified active Groww instrument mapping with explicit error status when invalid or missing.
+     * Resolve a verified active Groww instrument mapping.
      *
      * @return array{success: bool, status: string, groww_symbol: string, message: ?string}
      */
     public function resolveInstrumentMapping(string $tradingSymbol, string $segment = 'CASH', string $exchange = 'NSE'): array
     {
         $cleanSymbol = strtoupper(trim($tradingSymbol));
+
         if ($cleanSymbol === '' || str_contains($cleanSymbol, ' ')) {
             return [
                 'success' => false,
@@ -117,8 +119,10 @@ class MarketDataService
         }
 
         $cacheKey = "{$exchange}|{$segment}|{$cleanSymbol}";
+
         if (array_key_exists($cacheKey, $this->preloadedGrowwSymbols)) {
             $cached = $this->preloadedGrowwSymbols[$cacheKey];
+
             if ($cached !== '') {
                 return [
                     'success' => true,
@@ -143,6 +147,7 @@ class MarketDataService
             ->first(['groww_symbol']);
 
         $resolved = $instrument ? trim((string) ($instrument->groww_symbol ?? '')) : '';
+
         $this->preloadedGrowwSymbols[$cacheKey] = $resolved;
 
         if ($resolved !== '') {
@@ -179,9 +184,14 @@ class MarketDataService
             return [];
         }
 
-        $missing = array_values(array_filter($clean, fn (string $s) => !array_key_exists($s, $this->preloadedStockIds)));
+        $missing = array_values(array_filter(
+            $clean,
+            fn (string $s) => !array_key_exists($s, $this->preloadedStockIds)
+        ));
+
         if (!empty($missing)) {
             $rows = Stock::whereIn('symbol', $missing)->pluck('id', 'symbol');
+
             foreach ($missing as $sym) {
                 $id = $rows->get($sym);
                 $this->preloadedStockIds[$sym] = $id !== null ? (int) $id : null;
@@ -189,6 +199,7 @@ class MarketDataService
         }
 
         $resolved = [];
+
         foreach ($clean as $sym) {
             if (!empty($this->preloadedStockIds[$sym])) {
                 $resolved[$sym] = $this->preloadedStockIds[$sym];
@@ -200,7 +211,6 @@ class MarketDataService
 
     /**
      * Fetch and validate a live Groww quote.
-     * Rejects corrupted non-positive prices and optionally enforces max_data_age_minutes staleness.
      */
     public function fetchQuote(
         string $symbol,
@@ -211,6 +221,7 @@ class MarketDataService
         bool $enforceFreshness = false
     ): array {
         $cleanSymbol = strtoupper(trim($symbol));
+
         if ($cleanSymbol === '') {
             return [
                 'success' => false,
@@ -246,7 +257,7 @@ class MarketDataService
     }
 
     /**
-     * Batch fetch and validate live Groww quotes with short-circuiting on permanent AUTH_REQUIRED failures.
+     * Batch fetch and validate live Groww quotes.
      *
      * @param array<int, string> $symbols
      */
@@ -270,7 +281,15 @@ class MarketDataService
                 $heartbeat();
             }
 
-            $res = $this->fetchQuote($symbol, $segment, $exchange, $scanId, $heartbeat, $enforceFreshness);
+            $res = $this->fetchQuote(
+                $symbol,
+                $segment,
+                $exchange,
+                $scanId,
+                $heartbeat,
+                $enforceFreshness
+            );
+
             $results[$symbol] = $res;
 
             if (($res['status'] ?? '') === 'AUTH_REQUIRED') {
@@ -283,9 +302,6 @@ class MarketDataService
 
     /**
      * Validate quote fields against strict sanity and freshness thresholds.
-     * Never fabricates missing prices or percentage changes.
-     *
-     * @return array{valid: bool, status: string, message: ?string, data: array<string, mixed>}
      */
     public function validateNormalizedQuote(
         array $quoteData,
@@ -294,11 +310,19 @@ class MarketDataService
         bool $enforceFreshness = false
     ): array {
         $maxAge = $maxDataAgeMinutes ?? max(1, (int) ScanSetting::get('max_data_age_minutes', 15));
-        $nowIst = ($referenceTimeIst ?? Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
+
+        $nowIst = ($referenceTimeIst ?? Carbon::now('Asia/Kolkata'))
+            ->copy()
+            ->timezone('Asia/Kolkata');
 
         $lastPrice = $quoteData['last_price'] ?? null;
-        if ($lastPrice !== null && (!is_numeric($lastPrice) || !is_finite((float) $lastPrice) || (float) $lastPrice <= 0.0)) {
+
+        if (
+            $lastPrice !== null
+            && (!is_numeric($lastPrice) || !is_finite((float) $lastPrice) || (float) $lastPrice <= 0.0)
+        ) {
             $quoteData['is_valid_coverage'] = false;
+
             return [
                 'valid' => false,
                 'status' => 'INVALID_PAYLOAD',
@@ -308,8 +332,11 @@ class MarketDataService
         }
 
         $rawTimestamp = $quoteData['last_trade_time'] ?? null;
+
         $hasRawTimestamp = $rawTimestamp !== null && trim((string) $rawTimestamp) !== '';
+
         $quoteTime = $hasRawTimestamp ? $this->parseQuoteTimestamp($rawTimestamp) : null;
+
         $isFutureTimestamp = $quoteTime !== null && $quoteTime->gt($nowIst->copy()->addMinutes(2));
 
         if ($enforceFreshness) {
@@ -343,9 +370,11 @@ class MarketDataService
         }
 
         $validTimestamp = ($quoteTime !== null && !$isFutureTimestamp) ? $quoteTime : null;
+
         $ageMinutes = $validTimestamp !== null
             ? max(0.0, ($nowIst->getTimestamp() - $validTimestamp->getTimestamp()) / 60.0)
             : null;
+
         $isStale = $ageMinutes !== null && $ageMinutes > (float) $maxAge;
 
         $quoteData['quote_timestamp'] = $validTimestamp?->toIso8601String();
@@ -354,6 +383,7 @@ class MarketDataService
 
         if ($enforceFreshness && $isStale) {
             $quoteData['is_valid_coverage'] = false;
+
             return [
                 'valid' => false,
                 'status' => 'STALE_DATA',
@@ -375,9 +405,7 @@ class MarketDataService
     }
 
     /**
-     * Fetch and normalize 5-minute OHLCV candles from Groww API for a symbol.
-     *
-     * @return array{success: bool, status: string, message: string, candles: array<int, array>, rejected_invalid_candles: int}
+     * Fetch and normalize 5-minute OHLCV candles from Groww API.
      */
     public function fetch5MinuteCandles(
         string $tradingSymbol,
@@ -386,6 +414,7 @@ class MarketDataService
         ?callable $heartbeat = null
     ): array {
         $mapping = $this->resolveInstrumentMapping($tradingSymbol, 'CASH', 'NSE');
+
         if (!$mapping['success']) {
             return [
                 'success' => false,
@@ -397,6 +426,7 @@ class MarketDataService
         }
 
         $growwSymbol = $mapping['groww_symbol'];
+
         $windowStartIst = $startIst->copy()->timezone('Asia/Kolkata');
         $windowEndIst = $endIst->copy()->timezone('Asia/Kolkata');
 
@@ -442,12 +472,18 @@ class MarketDataService
 
         $normalized = [];
         $rejectedInvalid = 0;
+
         foreach ($response['candles'] as $rawCandle) {
             $parsed = $this->normalizeRawCandle($rawCandle, 5);
-            if ($parsed === null || !$this->matchesRequestedIntervalTimestamp($parsed, 5, $windowStartIst, $windowEndIst)) {
+
+            if (
+                $parsed === null
+                || !$this->matchesRequestedIntervalTimestamp($parsed, 5, $windowStartIst, $windowEndIst)
+            ) {
                 $rejectedInvalid++;
                 continue;
             }
+
             $normalized[] = $parsed;
         }
 
@@ -471,9 +507,7 @@ class MarketDataService
     }
 
     /**
-     * Fetch and normalize daily (1day) candles for previous trading day High/Low lookup.
-     *
-     * @return array{success: bool, status: string, message: string, candles: array<int, array>, rejected_invalid_candles: int}
+     * Fetch and normalize daily candles for previous trading day High/Low lookup.
      */
     public function fetchDailyCandles(
         string $tradingSymbol,
@@ -482,6 +516,7 @@ class MarketDataService
         ?callable $heartbeat = null
     ): array {
         $mapping = $this->resolveInstrumentMapping($tradingSymbol, 'CASH', 'NSE');
+
         if (!$mapping['success']) {
             return [
                 'success' => false,
@@ -493,6 +528,7 @@ class MarketDataService
         }
 
         $growwSymbol = $mapping['groww_symbol'];
+
         $windowStartIst = $startIst->copy()->timezone('Asia/Kolkata');
         $windowEndIst = $endIst->copy()->timezone('Asia/Kolkata');
 
@@ -538,12 +574,18 @@ class MarketDataService
 
         $normalized = [];
         $rejectedInvalid = 0;
+
         foreach ($response['candles'] as $rawCandle) {
             $parsed = $this->normalizeRawCandle($rawCandle, 1440);
-            if ($parsed === null || !$this->matchesRequestedIntervalTimestamp($parsed, 1440, $windowStartIst, $windowEndIst)) {
+
+            if (
+                $parsed === null
+                || !$this->matchesRequestedIntervalTimestamp($parsed, 1440, $windowStartIst, $windowEndIst)
+            ) {
                 $rejectedInvalid++;
                 continue;
             }
+
             $normalized[] = $parsed;
         }
 
@@ -567,7 +609,8 @@ class MarketDataService
     }
 
     /**
-     * Validate that a normalized candle timestamp matches the requested interval granularity and query bounds.
+     * Validate that a normalized candle timestamp matches the requested interval
+     * granularity and query bounds.
      */
     protected function matchesRequestedIntervalTimestamp(
         array $candle,
@@ -577,6 +620,7 @@ class MarketDataService
     ): bool {
         /** @var Carbon $start */
         $start = $candle['candle_start_at']->copy()->timezone('Asia/Kolkata');
+
         /** @var Carbon $end */
         $end = $candle['candle_end_at']->copy()->timezone('Asia/Kolkata');
 
@@ -590,11 +634,13 @@ class MarketDataService
             }
 
             $minStart = $windowStartIst->copy()->startOfMinute();
+
             return $start->gte($minStart) && $start->lte($windowEndIst);
         }
 
         if ($intervalMinutes === 1440) {
             $candleDate = $start->toDateString();
+
             return $candleDate >= $windowStartIst->toDateString()
                 && $candleDate <= $windowEndIst->toDateString()
                 && $start->second === 0;
@@ -604,9 +650,13 @@ class MarketDataService
     }
 
     /**
-     * Normalize Groww [timestamp, open, high, low, close, volume] array or associative candle object.
-     * Strictly rejects incomplete, non-numeric, non-finite, non-positive OHLC, negative volume,
-     * or inconsistent bar geometry (high < max(open, close) or low > min(open, close)) without fabricating values.
+     * Normalize Groww [timestamp, open, high, low, close, volume] candle.
+     *
+     * Daily candles may have a null open price. This is permitted only
+     * for daily candles because previous-day level calculations require
+     * high and low, not open.
+     *
+     * Five-minute candles still require complete OHLCV.
      */
     public function normalizeRawCandle(mixed $rawCandle, int $intervalMinutes = 5): ?array
     {
@@ -621,10 +671,14 @@ class MarketDataService
         $close = $rawCandle[4] ?? $rawCandle['close'] ?? null;
         $volume = $rawCandle[5] ?? $rawCandle['volume'] ?? null;
 
+        $allowMissingOpen = $intervalMinutes === 1440;
+        $hasOpen = $open !== null && $open !== '';
+
         if (
             $timestamp === null
             || $timestamp === ''
-            || !is_numeric($open)
+            || (!$allowMissingOpen && !$hasOpen)
+            || ($hasOpen && !is_numeric($open))
             || !is_numeric($high)
             || !is_numeric($low)
             || !is_numeric($close)
@@ -633,14 +687,14 @@ class MarketDataService
             return null;
         }
 
-        $openF = (float) $open;
+        $openF = $hasOpen ? (float) $open : null;
         $highF = (float) $high;
         $lowF = (float) $low;
         $closeF = (float) $close;
         $volumeF = (float) $volume;
 
         if (
-            !is_finite($openF)
+            ($openF !== null && !is_finite($openF))
             || !is_finite($highF)
             || !is_finite($lowF)
             || !is_finite($closeF)
@@ -649,11 +703,25 @@ class MarketDataService
             return null;
         }
 
-        if ($openF <= 0.0 || $highF <= 0.0 || $lowF <= 0.0 || $closeF <= 0.0 || $volumeF < 0.0) {
+        if (
+            ($openF !== null && $openF <= 0.0)
+            || $highF <= 0.0
+            || $lowF <= 0.0
+            || $closeF <= 0.0
+            || $volumeF < 0.0
+        ) {
             return null;
         }
 
-        if ($highF < max($openF, $closeF) || $lowF > min($openF, $closeF) || $highF < $lowF) {
+        // Validate geometry without inventing a missing daily open.
+        $referenceHigh = $openF !== null ? max($openF, $closeF) : $closeF;
+        $referenceLow = $openF !== null ? min($openF, $closeF) : $closeF;
+
+        if (
+            $highF < $referenceHigh
+            || $lowF > $referenceLow
+            || $highF < $lowF
+        ) {
             return null;
         }
 
@@ -662,15 +730,21 @@ class MarketDataService
         try {
             if (is_numeric($timestamp)) {
                 $ts = (int) $timestamp;
+
                 if ($ts <= 0) {
                     return null;
                 }
+
                 if ($ts > 9999999999) {
                     $ts = (int) floor($ts / 1000);
                 }
+
                 $startAt = Carbon::createFromTimestamp($ts, 'Asia/Kolkata');
             } else {
-                $startAt = Carbon::parse((string) $timestamp, 'Asia/Kolkata')->timezone('Asia/Kolkata');
+                $startAt = Carbon::parse(
+                    (string) $timestamp,
+                    'Asia/Kolkata'
+                )->timezone('Asia/Kolkata');
             }
         } catch (Throwable) {
             return null;
@@ -691,11 +765,17 @@ class MarketDataService
      * Load synchronized, validated completed 5-minute candles and previous trading-day levels
      * once per evaluation cycle so Strategies 1, 2, and 3 share the exact same dataset.
      *
-     * @return array{candles_by_symbol: Collection<string, Collection<int, IntradayCandle>>, prev_levels_by_symbol: Collection<string, IntradayPreviousDayLevel>}
+     * @return array{
+     *     candles_by_symbol: Collection<string, Collection<int, IntradayCandle>>,
+     *     prev_levels_by_symbol: Collection<string, IntradayPreviousDayLevel>
+     * }
      */
     public function loadIntradaySessionSnapshot(string $tradingDate, Carbon $effectiveCutoffIst): array
     {
-        $cutoffFormatted = $effectiveCutoffIst->copy()->timezone(config('app.timezone', 'UTC'))->format('Y-m-d H:i:s');
+        $cutoffFormatted = $effectiveCutoffIst
+            ->copy()
+            ->timezone(config('app.timezone', 'UTC'))
+            ->format('Y-m-d H:i:s');
 
         $candlesBySymbol = IntradayCandle::where('trading_date', $tradingDate)
             ->where('is_complete', true)
@@ -738,16 +818,22 @@ class MarketDataService
         try {
             if (is_numeric($rawTimestamp)) {
                 $ts = (int) $rawTimestamp;
+
                 if ($ts <= 0) {
                     return null;
                 }
+
                 if ($ts > 9999999999) {
                     $ts = (int) floor($ts / 1000);
                 }
+
                 return Carbon::createFromTimestamp($ts, 'Asia/Kolkata');
             }
 
-            return Carbon::parse((string) $rawTimestamp, 'Asia/Kolkata')->timezone('Asia/Kolkata');
+            return Carbon::parse(
+                (string) $rawTimestamp,
+                'Asia/Kolkata'
+            )->timezone('Asia/Kolkata');
         } catch (Throwable) {
             return null;
         }
