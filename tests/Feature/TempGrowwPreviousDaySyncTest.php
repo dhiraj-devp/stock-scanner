@@ -615,7 +615,9 @@ class TempGrowwPreviousDaySyncTest extends TestCase
             ->assertJsonPath('run.run_uuid', $runUuid);
 
         // Cron endpoint while active must NOT start a second run
-        $cron = $this->getJson('/internal/cron/groww-previous-day-sync?key=test_cron_secret_at_least_32_characters_long_12345');
+        $cron = $this->withHeaders([
+            'X-Cron-Secret' => 'test_cron_secret_at_least_32_characters_long_12345',
+        ])->getJson('/internal/cron/groww-previous-day-sync');
         $cron->assertStatus(200)
             ->assertJsonPath('already_running', true)
             ->assertJsonPath('status', 'ALREADY_RUNNING')
@@ -637,19 +639,25 @@ class TempGrowwPreviousDaySyncTest extends TestCase
         $this->actingAs($nonAdmin)->postJson('/intraday/temp-groww-sync/start')->assertStatus(403);
         $this->actingAs($nonAdmin)->get('/intraday/temp-groww-sync/status')->assertRedirect('/login');
 
-        // Missing or wrong cron key -> 403
+        // Missing header, incorrect header, and query-string secret -> all rejected with 403
         $this->getJson('/internal/cron/groww-previous-day-sync')->assertStatus(403);
-        $this->getJson('/internal/cron/groww-previous-day-sync?key=wrong_secret')->assertStatus(403);
-
-        // Disabled flag -> 403 even with valid secret
-        config(['services.groww_temp_prev_day_sync.enabled' => false]);
+        $this->withHeaders(['X-Cron-Secret' => 'wrong_secret'])
+            ->getJson('/internal/cron/groww-previous-day-sync')
+            ->assertStatus(403);
         $this->getJson('/internal/cron/groww-previous-day-sync?key=test_cron_secret_at_least_32_characters_long_12345')
+            ->assertStatus(403);
+
+        // Disabled flag -> 403 even with valid X-Cron-Secret header
+        config(['services.groww_temp_prev_day_sync.enabled' => false]);
+        $this->withHeaders(['X-Cron-Secret' => 'test_cron_secret_at_least_32_characters_long_12345'])
+            ->getJson('/internal/cron/groww-previous-day-sync')
             ->assertStatus(403)
             ->assertJsonPath('status', 'DISABLED');
 
-        // Enabled with valid secret -> dispatches job and returns 202 without exposing secrets or tokens
+        // Enabled with valid X-Cron-Secret header -> dispatches job and returns 202 without exposing secrets or tokens
         config(['services.groww_temp_prev_day_sync.enabled' => true]);
-        $resp = $this->getJson('/internal/cron/groww-previous-day-sync?key=test_cron_secret_at_least_32_characters_long_12345');
+        $resp = $this->withHeaders(['X-Cron-Secret' => 'test_cron_secret_at_least_32_characters_long_12345'])
+            ->getJson('/internal/cron/groww-previous-day-sync');
         $resp->assertStatus(202)
             ->assertJsonPath('success', true)
             ->assertJsonPath('status', 'QUEUED')
@@ -696,13 +704,16 @@ class TempGrowwPreviousDaySyncTest extends TestCase
         config(['services.groww_temp_prev_day_sync.rate_limit_per_minute' => 2]);
 
         $this->withServerVariables(['REMOTE_ADDR' => '10.10.10.99'])
-            ->getJson('/internal/cron/groww-previous-day-sync?key=wrong_1')
+            ->withHeaders(['X-Cron-Secret' => 'wrong_1'])
+            ->getJson('/internal/cron/groww-previous-day-sync')
             ->assertStatus(403);
         $this->withServerVariables(['REMOTE_ADDR' => '10.10.10.99'])
-            ->getJson('/internal/cron/groww-previous-day-sync?key=wrong_2')
+            ->withHeaders(['X-Cron-Secret' => 'wrong_2'])
+            ->getJson('/internal/cron/groww-previous-day-sync')
             ->assertStatus(403);
         $this->withServerVariables(['REMOTE_ADDR' => '10.10.10.99'])
-            ->getJson('/internal/cron/groww-previous-day-sync?key=wrong_3')
+            ->withHeaders(['X-Cron-Secret' => 'wrong_3'])
+            ->getJson('/internal/cron/groww-previous-day-sync')
             ->assertStatus(429);
 
         // Pre-seed old levels that must survive transient 5xx failure

@@ -49,7 +49,7 @@ class TempGrowwPreviousDaySyncController extends Controller
         }
 
         $configuredSecret = trim((string) (config('services.groww_temp_prev_day_sync.cron_secret') ?? ''));
-        $providedSecret = (string) $request->query('key', '');
+        $providedSecret = (string) ($request->header('X-Cron-Secret') ?? '');
 
         if ($configuredSecret === '' || $providedSecret === '' || ! hash_equals($configuredSecret, $providedSecret)) {
             Log::warning('Rejected unauthorized temporary Groww previous-day sync cron request.', [
@@ -59,7 +59,7 @@ class TempGrowwPreviousDaySyncController extends Controller
             return response()->json([
                 'success' => false,
                 'status' => 'FORBIDDEN',
-                'message' => 'Forbidden: invalid or missing cron key.',
+                'message' => 'Forbidden: invalid or missing X-Cron-Secret header.',
             ], 403);
         }
 
