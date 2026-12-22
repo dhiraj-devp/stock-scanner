@@ -118,6 +118,8 @@
     </div>
 </div>
 
+@include('intraday.partials.temp-groww-sync-card')
+
 <!-- Scheduled Stock-Selection Runs (09:20, 09:25, 09:30) & Snapshot Status -->
 <div class="card" style="margin-bottom:20px;">
     <div class="card-header">

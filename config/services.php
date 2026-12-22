@@ -45,4 +45,10 @@ return [
         'api_secret' => env('GROWW_API_SECRET'),
     ],
 
+    'groww_temp_prev_day_sync' => [
+        'enabled' => filter_var(env('GROWW_TEMP_PREV_DAY_SYNC_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'cron_secret' => env('GROWW_TEMP_PREV_DAY_SYNC_SECRET'),
+        'rate_limit_per_minute' => max(1, (int) env('GROWW_TEMP_PREV_DAY_SYNC_RATE_LIMIT', 10)),
+    ],
+
 ];

@@ -6,6 +6,7 @@ use App\Http\Controllers\HistoryController;
 use App\Http\Controllers\IntradayController;
 use App\Http\Controllers\LogViewerController;
 use App\Http\Controllers\SettingsController;
+use App\Http\Controllers\TempGrowwPreviousDaySyncController;
 use App\Http\Middleware\EnsureAdmin;
 use Illuminate\Support\Facades\Route;
 
@@ -40,6 +41,10 @@ Route::middleware(['auth', EnsureAdmin::class])->group(function () {
     Route::get('/intraday', [IntradayController::class, 'index'])->name('intraday.index');
     Route::get('/intraday/status', [IntradayController::class, 'status'])->name('intraday.status');
 
+    // Temporary Groww Previous-Day Data Sync (Admin Only)
+    Route::post('/intraday/temp-groww-sync/start', [TempGrowwPreviousDaySyncController::class, 'start'])->name('intraday.temp_groww_sync.start');
+    Route::get('/intraday/temp-groww-sync/status', [TempGrowwPreviousDaySyncController::class, 'status'])->name('intraday.temp_groww_sync.status');
+
     // Integration Settings & Diagnostics
     Route::get('/settings', [SettingsController::class, 'index'])->name('settings');
     Route::post('/settings', [SettingsController::class, 'update'])->name('settings.update');
@@ -54,3 +59,8 @@ Route::middleware(['auth', EnsureAdmin::class])->group(function () {
     Route::post('/settings/holidays', [SettingsController::class, 'addHoliday'])->name('settings.holidays.add');
     Route::delete('/settings/holidays/{id}', [SettingsController::class, 'deleteHoliday'])->name('settings.holidays.delete');
 });
+
+// Temporary Groww Previous-Day Data Sync Cron Endpoint
+Route::get('/internal/cron/groww-previous-day-sync', [TempGrowwPreviousDaySyncController::class, 'cronTrigger'])
+    ->middleware('throttle:temp-groww-sync-cron')
+    ->name('cron.temp_groww_prev_day_sync');
