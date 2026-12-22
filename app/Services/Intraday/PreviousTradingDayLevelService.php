@@ -85,6 +85,11 @@ class PreviousTradingDayLevelService
         ))));
 
         $existingSymbols = IntradayPreviousDayLevel::where('trading_date', $tradingDate)
+            ->where('previous_high', '>', 0)
+            ->where('previous_low', '>', 0)
+            ->whereColumn('previous_high', '>=', 'previous_low')
+            ->whereNotNull('previous_trading_date')
+            ->where('previous_trading_date', '<', $tradingDate)
             ->pluck('symbol')
             ->mapWithKeys(fn ($s) => [strtoupper(trim((string) $s)) => true])
             ->all();
@@ -104,6 +109,11 @@ class PreviousTradingDayLevelService
                 'skipped_existing' => count($targetSymbols),
                 'missing' => [],
                 'errors' => [],
+                'transient_errors' => [],
+                'payload_errors' => [],
+                'empty_candle_symbols' => [],
+                'missing_instruments' => [],
+                'no_data_symbols' => [],
             ];
         }
 
@@ -148,7 +158,41 @@ class PreviousTradingDayLevelService
         $skippedExisting = 0;
         $missing = [];
         $errors = [];
+        $transientErrors = [];
+        $payloadErrors = [];
+        $emptyCandleSymbols = [];
+        $missingInstruments = [];
+        $noDataSymbols = [];
         $budgetMode = ($softBudgetSeconds !== null || $hardTimeoutSeconds !== null);
+
+        $baseResult = function (bool $completed, ?string $stopReason, float $cooldownRem) use (
+            $targetSymbols,
+            &$stored,
+            &$skippedExisting,
+            &$missing,
+            &$errors,
+            &$transientErrors,
+            &$payloadErrors,
+            &$emptyCandleSymbols,
+            &$missingInstruments,
+            &$noDataSymbols
+        ): array {
+            return [
+                'completed' => $completed,
+                'stop_reason' => $stopReason,
+                'cooldown_remaining_seconds' => $cooldownRem,
+                'total' => count($targetSymbols),
+                'stored' => $stored,
+                'skipped_existing' => $skippedExisting,
+                'missing' => $missing,
+                'errors' => $errors,
+                'transient_errors' => $transientErrors,
+                'payload_errors' => $payloadErrors,
+                'empty_candle_symbols' => $emptyCandleSymbols,
+                'missing_instruments' => $missingInstruments,
+                'no_data_symbols' => $noDataSymbols,
+            ];
+        };
 
         foreach ($targetSymbols as $symbol) {
             if ($heartbeat !== null) {
@@ -163,29 +207,11 @@ class PreviousTradingDayLevelService
             $elapsed = max(0.0, (float) $nowFn() - $startedAt);
 
             if ($softBudgetSeconds !== null && $elapsed >= $softBudgetSeconds) {
-                return [
-                    'completed' => false,
-                    'stop_reason' => 'SOFT_BUDGET_EXCEEDED',
-                    'cooldown_remaining_seconds' => 0.0,
-                    'total' => count($targetSymbols),
-                    'stored' => $stored,
-                    'skipped_existing' => $skippedExisting,
-                    'missing' => $missing,
-                    'errors' => $errors,
-                ];
+                return $baseResult(false, 'SOFT_BUDGET_EXCEEDED', 0.0);
             }
 
             if ($hardTimeoutSeconds !== null && ($hardTimeoutSeconds - $elapsed) < ($maxSingleBlocking + $safetyMarginSeconds)) {
-                return [
-                    'completed' => false,
-                    'stop_reason' => 'INSUFFICIENT_TIME_MARGIN',
-                    'cooldown_remaining_seconds' => 0.0,
-                    'total' => count($targetSymbols),
-                    'stored' => $stored,
-                    'skipped_existing' => $skippedExisting,
-                    'missing' => $missing,
-                    'errors' => $errors,
-                ];
+                return $baseResult(false, 'INSUFFICIENT_TIME_MARGIN', 0.0);
             }
 
             if ($injectedDailyCandles === null && $budgetMode) {
@@ -195,16 +221,7 @@ class PreviousTradingDayLevelService
                     || ($cooldownRem > 0.0 && $softBudgetSeconds !== null && ($elapsed + $cooldownRem) >= $softBudgetSeconds)
                     || ($cooldownRem > 0.0 && $hardTimeoutSeconds !== null && ($hardTimeoutSeconds - $elapsed - $cooldownRem) < ($maxSingleBlocking + $safetyMarginSeconds))
                 ) {
-                    return [
-                        'completed' => false,
-                        'stop_reason' => 'RATE_LIMITED',
-                        'cooldown_remaining_seconds' => $cooldownRem,
-                        'total' => count($targetSymbols),
-                        'stored' => $stored,
-                        'skipped_existing' => $skippedExisting,
-                        'missing' => $missing,
-                        'errors' => $errors,
-                    ];
+                    return $baseResult(false, 'RATE_LIMITED', $cooldownRem);
                 }
             }
 
@@ -225,50 +242,59 @@ class PreviousTradingDayLevelService
                     $heartbeat();
                 }
                 if (!$res['success']) {
-                    if (($res['status'] ?? '') === 'AUTH_REQUIRED') {
+                    $resStatus = (string) ($res['status'] ?? 'ERROR');
+
+                    if ($resStatus === 'AUTH_REQUIRED') {
                         $errors[$symbol] = $res['message'];
-                        $missing[] = $symbol;
                         $this->logger->warning('AUTH', "Stopping previous-day sync immediately on AUTH_REQUIRED for {$symbol}: {$res['message']}", [
                             'stage' => 'INTRADAY_PREV_DAY_LEVELS',
                             'summary' => ['trading_date' => $tradingDate, 'symbol' => $symbol],
                         ]);
 
-                        return [
-                            'completed' => false,
-                            'stop_reason' => 'AUTH_REQUIRED',
-                            'cooldown_remaining_seconds' => 0.0,
-                            'total' => count($targetSymbols),
-                            'stored' => $stored,
-                            'skipped_existing' => $skippedExisting,
-                            'missing' => $missing,
-                            'errors' => $errors,
-                        ];
+                        return $baseResult(false, 'AUTH_REQUIRED', 0.0);
                     }
 
-                    if ($budgetMode && ($res['status'] ?? '') === 'RATE_LIMITED') {
+                    // HTTP 429 must NEVER be treated as missing historical data regardless of caller mode
+                    if ($resStatus === 'RATE_LIMITED') {
                         $cooldownRem = max(1.0, $this->provider->getCooldownRemainingSeconds());
 
-                        return [
-                            'completed' => false,
-                            'stop_reason' => 'RATE_LIMITED',
-                            'cooldown_remaining_seconds' => $cooldownRem,
-                            'total' => count($targetSymbols),
-                            'stored' => $stored,
-                            'skipped_existing' => $skippedExisting,
-                            'missing' => $missing,
-                            'errors' => $errors,
-                        ];
+                        return $baseResult(false, 'RATE_LIMITED', $cooldownRem);
                     }
 
                     $errors[$symbol] = $res['message'];
                     $missing[] = $symbol;
+
+                    if (in_array($resStatus, ['MISSING_INSTRUMENT', 'INVALID_SYMBOL'], true)) {
+                        $missingInstruments[] = $symbol;
+                    } elseif (in_array($resStatus, ['INVALID_PAYLOAD', 'INVALID_CANDLE_DATA'], true)) {
+                        $payloadErrors[$symbol] = $res['message'];
+                    } else {
+                        // Retryable HTTP 5xx, timeouts, and network failures
+                        $transientErrors[$symbol] = $res['message'];
+                    }
                     continue;
                 }
                 $candles = $res['candles'];
             }
 
+            if (empty($candles)) {
+                $emptyCandleSymbols[] = $symbol;
+                $errors[$symbol] = 'Groww historical endpoint returned empty candles array.';
+                $missing[] = $symbol;
+                continue;
+            }
+
             $previousCandle = $this->selectPreviousTradingDayCandle($candles, $tradingDate, $holidaySet);
             if ($previousCandle === null) {
+                $noDataSymbols[] = $symbol;
+                $missing[] = $symbol;
+                continue;
+            }
+
+            $prevHigh = (float) ($previousCandle['high'] ?? 0.0);
+            $prevLow = (float) ($previousCandle['low'] ?? 0.0);
+            if ($prevHigh <= 0.0 || $prevLow <= 0.0 || $prevHigh < $prevLow) {
+                $payloadErrors[$symbol] = 'Selected daily candle has invalid high/low bounds.';
                 $missing[] = $symbol;
                 continue;
             }
@@ -284,8 +310,8 @@ class PreviousTradingDayLevelService
                     'intraday_session_id' => $session->id,
                     'stock_id' => $constituent?->stock_id,
                     'previous_trading_date' => $previousCandle['candle_start_at']->toDateString(),
-                    'previous_high' => $previousCandle['high'],
-                    'previous_low' => $previousCandle['low'],
+                    'previous_high' => $prevHigh,
+                    'previous_low' => $prevLow,
                     'source' => 'GROWW_HISTORICAL_1DAY',
                     'retrieved_at' => Carbon::now('Asia/Kolkata'),
                 ]
@@ -296,22 +322,22 @@ class PreviousTradingDayLevelService
         }
 
         if (!empty($missing)) {
-            $this->logger->warning('INTRADAY_DATA', 'Missing previous trading day levels for ' . count($missing) . ' F&O symbols', [
+            $this->logger->warning('INTRADAY_DATA', 'Incomplete previous trading day levels for ' . count($missing) . ' F&O symbol(s)', [
                 'stage' => 'INTRADAY_PREV_DAY_LEVELS',
-                'summary' => ['trading_date' => $tradingDate, 'missing_count' => count($missing), 'errors_count' => count($errors)],
+                'summary' => [
+                    'trading_date' => $tradingDate,
+                    'missing_count' => count($missing),
+                    'transient_errors_count' => count($transientErrors),
+                    'payload_errors_count' => count($payloadErrors),
+                    'empty_candles_count' => count($emptyCandleSymbols),
+                    'missing_instruments_count' => count($missingInstruments),
+                    'no_data_count' => count($noDataSymbols),
+                    'errors_count' => count($errors),
+                ],
             ]);
         }
 
-        return [
-            'completed' => true,
-            'stop_reason' => null,
-            'cooldown_remaining_seconds' => 0.0,
-            'total' => count($targetSymbols),
-            'stored' => $stored,
-            'skipped_existing' => $skippedExisting,
-            'missing' => $missing,
-            'errors' => $errors,
-        ];
+        return $baseResult(true, null, 0.0);
     }
 
     /**

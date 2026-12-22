@@ -111,22 +111,35 @@ class IntradaySessionManager
         );
 
         if ($heartbeat !== null) {
-            $this->levelService->syncForSession($session, $injectedDailyCandles, $heartbeat);
+            $syncResult = $this->levelService->syncForSession($session, $injectedDailyCandles, $heartbeat);
         } else {
-            $this->levelService->syncForSession($session, $injectedDailyCandles);
+            $syncResult = $this->levelService->syncForSession($session, $injectedDailyCandles);
         }
 
         $check = $this->checkInitializationPrerequisite($dateStr, $session->fresh(), false);
         if (!$check['levels_ready']) {
+            $reason = $check['reason'];
+            $stopReason = $syncResult['stop_reason'] ?? null;
+            if ($stopReason === 'AUTH_REQUIRED') {
+                $reason = "Session initialization aborted for {$dateStr}: Groww authentication failure (AUTH_REQUIRED). " . $reason;
+            } elseif ($stopReason === 'RATE_LIMITED') {
+                $cooldownSec = (int) ceil((float) ($syncResult['cooldown_remaining_seconds'] ?? 0.0));
+                $reason = "Session initialization paused for {$dateStr}: Groww API rate-limited (HTTP 429, cooldown {$cooldownSec}s). " . $reason;
+            } elseif (!empty($syncResult['transient_errors'])) {
+                $reason = "Session initialization encountered transient Groww API/network errors for {$dateStr}. " . $reason;
+            } elseif (!empty($syncResult['payload_errors']) || !empty($syncResult['empty_candle_symbols'])) {
+                $reason = "Session initialization received empty or malformed candle payload(s) for {$dateStr}. " . $reason;
+            }
+
             if ($session->session_status !== IntradayTradingSession::STATUS_COMPLETED) {
                 $session->update([
                     'session_status' => IntradayTradingSession::STATUS_FAILED,
-                    'status_reason' => $check['reason'],
-                    'error_message' => $check['reason'],
+                    'status_reason' => $reason,
+                    'error_message' => $reason,
                 ]);
             }
 
-            throw new IncompleteInitializationException($check['reason']);
+            throw new IncompleteInitializationException($reason);
         }
 
         if ($session->session_status !== IntradayTradingSession::STATUS_COMPLETED) {
@@ -282,6 +295,11 @@ class IntradaySessionManager
             ->all();
 
         $existingSymbols = IntradayPreviousDayLevel::where('trading_date', $dateStr)
+            ->where('previous_high', '>', 0)
+            ->where('previous_low', '>', 0)
+            ->whereColumn('previous_high', '>=', 'previous_low')
+            ->whereNotNull('previous_trading_date')
+            ->where('previous_trading_date', '<', $dateStr)
             ->pluck('symbol')
             ->map(fn ($s) => strtoupper(trim((string) $s)))
             ->filter()

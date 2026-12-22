@@ -1484,6 +1484,18 @@ class GrowwMarketDataProvider
             ];
         }
 
+        $envelopeStatus = strtoupper(trim((string) ($json['status'] ?? '')));
+        if (in_array($envelopeStatus, ['FAILURE', 'FAILED', 'ERROR'], true)) {
+            $envelopeMsg = $this->redactErrorMessage($this->extractErrorMessage($result['response']));
+            return [
+                'success' => false,
+                'status' => 'INVALID_PAYLOAD',
+                'status_code' => $result['status_code'],
+                'message' => "Groww historical candles response indicated {$envelopeStatus}: {$envelopeMsg}",
+                'candles' => [],
+            ];
+        }
+
         if (array_key_exists('payload', $json)) {
             if (!is_array($json['payload'])) {
                 return [

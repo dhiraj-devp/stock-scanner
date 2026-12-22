@@ -1881,6 +1881,694 @@ class ChunkedInitializationTest extends TestCase
 
         $this->assertTrue($resMissing['completed']);
         $this->assertSame(['FNOSYM002'], $resMissing['missing']);
+        $this->assertSame(['FNOSYM002'], $resMissing['missing_instruments']);
         $this->assertStringContainsString('Missing active Groww instrument mapping', $resMissing['errors']['FNOSYM002'] ?? '');
+    }
+
+    public function test_http_429_retry_and_repeated_429_never_marks_symbols_permanently_missing(): void
+    {
+        $mondayDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$mondayDate} 09:17:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$mondayDate} 07:00:00");
+
+        $clock = 1797824820.0;
+        $this->bindFastVirtualProvider($clock);
+        $this->seedFnoUniverse(2);
+
+        $session = IntradayTradingSession::create([
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_WAITING,
+        ]);
+
+        // 1. HTTP 429 on attempt 1 followed by 200 success -> level persisted, missing empty
+        Http::fake([
+            'api.groww.in/v1/historical/candles*NSE-FNOSYM001*' => Http::sequence()
+                ->push(['status' => 'FAILURE', 'message' => 'Too many requests'], 429, ['Retry-After' => '2'])
+                ->push([
+                    'status' => 'SUCCESS',
+                    'payload' => [
+                        'candles' => [
+                            ['2026-12-18T00:00:00', 1000.0, 1025.0, 995.0, 1015.0, 120000],
+                        ],
+                    ],
+                ], 200),
+            // 2. Repeated HTTP 429 (all 3 attempts) on FNOSYM002 -> must return stop_reason=RATE_LIMITED even when budgetMode=false!
+            'api.groww.in/v1/historical/candles*NSE-FNOSYM002*' => Http::response(
+                ['status' => 'FAILURE', 'message' => 'Rate limit exceeded'],
+                429,
+                ['Retry-After' => '2']
+            ),
+        ]);
+
+        // Call syncSymbolsForSession WITHOUT budget args (budgetMode = false, as in syncForSession / recovery)
+        $res = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession($session, ['FNOSYM001', 'FNOSYM002']);
+
+        $this->assertFalse($res['completed']);
+        $this->assertSame('RATE_LIMITED', $res['stop_reason']);
+        $this->assertSame([], $res['missing'], 'Repeated HTTP 429 must never populate missing historical data.');
+        $this->assertSame(1, $res['stored']);
+        $this->assertDatabaseHas('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM001',
+            'previous_high' => 1025.0,
+        ]);
+        $this->assertDatabaseMissing('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM002',
+        ]);
+    }
+
+    public function test_http_5xx_timeout_401_403_and_empty_or_malformed_payload_classification(): void
+    {
+        $mondayDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$mondayDate} 09:18:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$mondayDate} 07:00:00");
+
+        $clock = 1797824880.0;
+        $this->bindFastVirtualProvider($clock);
+        $this->seedFnoUniverse(6);
+
+        $session = IntradayTradingSession::create([
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_WAITING,
+        ]);
+
+        $phase = 'mixed';
+        $timeoutCalls = 1;
+        $sym1Calls = 0;
+        Http::fake(function ($request) use (&$phase, &$sym1Calls, &$timeoutCalls) {
+            if ($phase === 'empty') {
+                return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => []]], 200);
+            }
+            if ($phase === 'forbidden') {
+                return Http::response(['message' => 'Forbidden'], 403);
+            }
+
+            $sym = $request->data()['groww_symbol'] ?? '';
+            if ($sym === 'NSE-FNOSYM001') {
+                return (++$sym1Calls === 1)
+                    ? Http::response(['message' => 'Service unavailable'], 503)
+                    : Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-18T00:00:00', 100.0, 110.0, 95.0, 108.0, 5000]]]], 200);
+            }
+            if ($sym === 'NSE-FNOSYM002') {
+                if ($timeoutCalls === 1) {
+                    $timeoutCalls++;
+                    throw new \Illuminate\Http\Client\ConnectionException('cURL error 28: Operation timed out');
+                }
+                return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-18T00:00:00', 200.0, 215.0, 198.0, 212.0, 6000]]]], 200);
+            }
+            if ($sym === 'NSE-FNOSYM003') {
+                return Http::response(['message' => 'Bad Gateway'], 502);
+            }
+            if ($sym === 'NSE-FNOSYM004') {
+                return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => []]], 200);
+            }
+            if ($sym === 'NSE-FNOSYM005') {
+                return Http::response(['status' => 'FAILURE', 'error' => ['errorMessage' => 'Upstream failure'], 'payload' => ['candles' => []]], 200);
+            }
+            return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-20T00:00:00', 300.0, 310.0, 295.0, 305.0, 100]]]], 200);
+        });
+
+        $res = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession(
+            $session,
+            ['FNOSYM001', 'FNOSYM002', 'FNOSYM003', 'FNOSYM004', 'FNOSYM005', 'FNOSYM006']
+        );
+
+        $this->assertTrue($res['completed']);
+        $this->assertSame(2, $res['stored'], '503+200 and Timeout+200 must persist cleanly.');
+        $this->assertArrayHasKey('FNOSYM003', $res['transient_errors']);
+        $this->assertSame(['FNOSYM004'], $res['empty_candle_symbols']);
+        $this->assertArrayHasKey('FNOSYM005', $res['payload_errors']);
+        $this->assertSame(['FNOSYM006'], $res['no_data_symbols']);
+
+        // Existing valid levels (FNOSYM001, FNOSYM002) are NEVER overwritten by subsequent empty/error responses
+        $phase = 'empty';
+        $recheck = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession($session, ['FNOSYM001', 'FNOSYM002']);
+        $this->assertTrue($recheck['completed']);
+        $this->assertSame(2, $recheck['skipped_existing']);
+        $this->assertDatabaseHas('intraday_previous_day_levels', [
+            'trading_date' => $mondayDate,
+            'symbol' => 'FNOSYM001',
+            'previous_high' => 110.0,
+        ]);
+
+        // HTTP 403 authentication failure reported cleanly as AUTH_REQUIRED (never added to missing/no_data_symbols)
+        $phase = 'forbidden';
+        $authRes = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession($session, ['FNOSYM003']);
+        $this->assertFalse($authRes['completed']);
+        $this->assertSame('AUTH_REQUIRED', $authRes['stop_reason']);
+        $this->assertSame([], $authRes['missing']);
+        $this->assertSame([], $authRes['no_data_symbols']);
+        $this->assertArrayHasKey('FNOSYM003', $authRes['errors']);
+    }
+
+    public function test_partial_chunk_resumes_safely_on_429_respecting_shared_cooldown_and_requiring_all_levels(): void
+    {
+        $mondayDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$mondayDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$mondayDate} 07:00:00");
+
+        $clock = 1797824700.0;
+        $limiter = $this->bindFastVirtualProvider($clock);
+        $this->seedFnoUniverse(3);
+
+        // 1. Active shared cooldown prevents any HTTP call during its active period
+        $limiter->registerCooldown(18.0, $clock);
+        $sym2Calls = 0;
+        $calledSymbols = [];
+        Http::fake(function ($request) use (&$sym2Calls, &$calledSymbols) {
+            $sym = $request->data()['groww_symbol'] ?? '';
+            $calledSymbols[] = $sym;
+
+            if ($sym === 'NSE-FNOSYM001') {
+                return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-18T00:00:00', 100.0, 105.0, 99.0, 104.0, 1000]]]], 200);
+            }
+
+            if ($sym === 'NSE-FNOSYM002') {
+                $sym2Calls++;
+                if ($sym2Calls <= 3) {
+                    return Http::response(['message' => 'Too many requests'], 429);
+                }
+                return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-18T00:00:00', 200.0, 210.0, 195.0, 205.0, 2000]]]], 200);
+            }
+
+            return Http::response(['status' => 'SUCCESS', 'payload' => ['candles' => [['2026-12-18T00:00:00', 300.0, 310.0, 295.0, 308.0, 3000]]]], 200);
+        });
+
+        $session = IntradayTradingSession::create([
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_WAITING,
+        ]);
+        $blockedByCooldown = app(PreviousTradingDayLevelService::class)->syncSymbolsForSession(
+            $session,
+            ['FNOSYM001', 'FNOSYM002', 'FNOSYM003'],
+            null,
+            null,
+            60.0,
+            230.0,
+            15.0,
+            fn () => $clock,
+            $clock
+        );
+        $this->assertFalse($blockedByCooldown['completed']);
+        $this->assertSame('RATE_LIMITED', $blockedByCooldown['stop_reason']);
+        $this->assertSame([], $calledSymbols, 'No HTTP request should be sent while shared cooldown is active.');
+
+        // Advance clock past cooldown
+        $clock += 20.0;
+        $limiter->reset();
+
+        // Remove temporary session so coordinator runs cleanly from start
+        $session->delete();
+        dispatch(new InitializeIntradaySessionJob($mondayDate));
+
+        // Run coordinator
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        app('queue.worker')->runNextJob('database', 'intraday', new WorkerOptions(maxTries: 0, timeout: 240));
+
+        // First chunk attempt: FNOSYM001 saved, FNOSYM002 hits 429 x3 -> released back to queue
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        $this->artisan('queue:work', [
+            'connection' => 'database',
+            '--queue' => 'intraday',
+            '--once' => true,
+            '--tries' => 0,
+            '--timeout' => 240,
+        ])->assertSuccessful();
+
+        $this->assertDatabaseHas('intraday_previous_day_levels', ['trading_date' => $mondayDate, 'symbol' => 'FNOSYM001']);
+        $this->assertDatabaseMissing('intraday_previous_day_levels', ['trading_date' => $mondayDate, 'symbol' => 'FNOSYM002']);
+        $this->assertSame(1, DB::table('jobs')->where('queue', 'intraday')->count(), 'Chunk paused on 429 must be released back to queue.');
+        $this->assertSame(0, DB::table('failed_jobs')->count());
+
+        // Initialization must NOT be RUNNING while only 1/3 levels exist
+        $this->assertDatabaseMissing('intraday_trading_sessions', [
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_RUNNING,
+        ]);
+
+        // Advance clock past cooldown, clear history, and resume chunk
+        $clock += 20.0;
+        $limiter->reset();
+        $calledSymbols = [];
+
+        DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+        $this->artisan('queue:work', [
+            'connection' => 'database',
+            '--queue' => 'intraday',
+            '--once' => true,
+            '--tries' => 0,
+            '--timeout' => 240,
+        ])->assertSuccessful();
+
+        $this->assertNotContains('NSE-FNOSYM001', $calledSymbols, 'Already persisted symbol must not be re-fetched on chunk resume.');
+        $this->assertContains('NSE-FNOSYM002', $calledSymbols);
+        $this->assertContains('NSE-FNOSYM003', $calledSymbols);
+        $this->assertSame(3, IntradayPreviousDayLevel::where('trading_date', $mondayDate)->count());
+        $this->assertSame(0, DB::table('failed_jobs')->count());
+        $this->assertDatabaseHas('intraday_trading_sessions', [
+            'trading_date' => $mondayDate,
+            'session_status' => IntradayTradingSession::STATUS_RUNNING,
+        ]);
+    }
+
+    public function test_direct_initialize_session_partial_429_does_not_mark_running_and_recovers_preserving_valid_rows(): void
+    {
+        $tradingDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$tradingDate} 07:00:00");
+
+        try {
+            $clock = 1797824700.0;
+            $this->bindFastVirtualProvider($clock);
+            $this->seedFnoUniverse(4);
+
+            $phase = 'partial_429';
+            $calledByPhase = [];
+
+            Http::fake(function ($request) use (&$phase, &$calledByPhase) {
+                parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+                $sym = (string) ($q['groww_symbol'] ?? '');
+                $calledByPhase[$phase][] = $sym;
+
+                if ($phase === 'partial_429') {
+                    if ($sym === 'NSE-FNOSYM001') {
+                        return Http::response([
+                            'status' => 'SUCCESS',
+                            'payload' => ['candles' => [['2026-12-18T00:00:00', 500.0, 515.0, 495.0, 510.0, 100000]]],
+                        ], 200);
+                    }
+                    if ($sym === 'NSE-FNOSYM002') {
+                        return Http::response([
+                            'status' => 'SUCCESS',
+                            'payload' => ['candles' => [['2026-12-18T00:00:00', 600.0, 615.0, 595.0, 610.0, 100000]]],
+                        ], 200);
+                    }
+
+                    return Http::response(['status' => 'FAILURE', 'message' => 'Rate limit'], 429, ['Retry-After' => '3']);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => ['candles' => [['2026-12-18T00:00:00', 700.0, 715.0, 695.0, 710.0, 100000]]],
+                ], 200);
+            });
+
+            $manager = app(IntradaySessionManager::class);
+            try {
+                $manager->initializeSession($tradingDate);
+                $this->fail('Expected IncompleteInitializationException when HTTP 429 leaves missing previous-day levels.');
+            } catch (\App\Services\Intraday\IncompleteInitializationException $e) {
+                $this->assertStringContainsString('Groww API rate-limited', $e->getMessage());
+            }
+
+            $firstSession = IntradayTradingSession::where('trading_date', $tradingDate)->firstOrFail();
+            $this->assertSame(IntradayTradingSession::STATUS_FAILED, $firstSession->session_status);
+            $this->assertNotSame(IntradayTradingSession::STATUS_RUNNING, $firstSession->session_status);
+
+            $prereqBefore = $manager->checkInitializationPrerequisite($tradingDate, $firstSession, false);
+            $this->assertFalse($prereqBefore['levels_ready']);
+            $this->assertFalse($prereqBefore['ready']);
+            $this->assertSame(2, $prereqBefore['present_count']);
+            $this->assertEqualsCanonicalizing(['FNOSYM003', 'FNOSYM004'], $prereqBefore['missing_symbols']);
+
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM001',
+                'previous_high' => 515.0,
+                'previous_low' => 495.0,
+            ]);
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM002',
+                'previous_high' => 615.0,
+                'previous_low' => 595.0,
+            ]);
+
+            $clock += 10.0;
+            Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:10", 'Asia/Kolkata'));
+            $phase = 'recovery';
+
+            $recoveredSession = $manager->initializeSession($tradingDate);
+
+            $this->assertSame(IntradayTradingSession::STATUS_RUNNING, $recoveredSession->session_status);
+            $this->assertNotContains('NSE-FNOSYM001', $calledByPhase['recovery'] ?? []);
+            $this->assertNotContains('NSE-FNOSYM002', $calledByPhase['recovery'] ?? []);
+            $this->assertEqualsCanonicalizing(['NSE-FNOSYM003', 'NSE-FNOSYM004'], $calledByPhase['recovery'] ?? []);
+            $this->assertSame(4, IntradayPreviousDayLevel::where('trading_date', $tradingDate)->count());
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM001',
+                'previous_high' => 515.0,
+                'previous_low' => 495.0,
+            ]);
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM002',
+                'previous_high' => 615.0,
+                'previous_low' => 595.0,
+            ]);
+            $this->assertTrue($manager->checkInitializationPrerequisite($tradingDate, $recoveredSession, true)['ready']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_chunk_queue_work_recovers_from_5xx_and_connection_exception(): void
+    {
+        $tradingDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$tradingDate} 07:00:00");
+
+        try {
+            $clock = 1797824700.0;
+            $this->bindFastVirtualProvider($clock);
+            $this->seedFnoUniverse(3);
+
+            $phase = 'transient_failures';
+            $calledByPhase = [];
+
+            Http::fake(function ($request) use (&$phase, &$calledByPhase) {
+                parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+                $sym = (string) ($q['groww_symbol'] ?? '');
+                $calledByPhase[$phase][] = $sym;
+
+                if ($phase === 'transient_failures') {
+                    if ($sym === 'NSE-FNOSYM001') {
+                        return Http::response([
+                            'status' => 'SUCCESS',
+                            'payload' => ['candles' => [['2026-12-18T00:00:00', 500.0, 510.0, 490.0, 505.0, 100000]]],
+                        ], 200);
+                    }
+                    if ($sym === 'NSE-FNOSYM002') {
+                        return Http::response(['status' => 'FAILURE', 'message' => 'Upstream 503'], 503);
+                    }
+
+                    throw new \Illuminate\Http\Client\ConnectionException('cURL error 28: Operation timed out');
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => ['candles' => [['2026-12-18T00:00:00', 700.0, 725.0, 690.0, 715.0, 100000]]],
+                ], 200);
+            });
+
+            dispatch(new InitializeIntradaySessionJob($tradingDate));
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', [
+                'connection' => 'database',
+                '--queue' => 'intraday',
+                '--once' => true,
+                '--tries' => 0,
+                '--timeout' => 180,
+            ])->assertSuccessful();
+
+            // Attempt 1 of chunk job: FNOSYM001 persists; 5xx and ConnectionException release job back for retry
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', [
+                'connection' => 'database',
+                '--queue' => 'intraday',
+                '--once' => true,
+                '--tries' => 0,
+                '--timeout' => 240,
+            ])->assertSuccessful();
+
+            $this->assertSame(1, IntradayPreviousDayLevel::where('trading_date', $tradingDate)->count());
+            $this->assertSame(1, DB::table('jobs')->where('queue', 'intraday')->count());
+            $this->assertSame(0, DB::table('failed_jobs')->count());
+            $this->assertSame(
+                IntradayTradingSession::STATUS_WAITING,
+                IntradayTradingSession::where('trading_date', $tradingDate)->value('session_status')
+            );
+
+            // Attempt 2 after transient issues clear: FNOSYM001 is skipped and chunk finishes cleanly
+            $clock += 10.0;
+            Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:10", 'Asia/Kolkata'));
+            $phase = 'recover_transient';
+
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', [
+                'connection' => 'database',
+                '--queue' => 'intraday',
+                '--once' => true,
+                '--tries' => 0,
+                '--timeout' => 240,
+            ])->assertSuccessful();
+
+            $this->assertNotContains('NSE-FNOSYM001', $calledByPhase['recover_transient'] ?? []);
+            $this->assertEqualsCanonicalizing(['NSE-FNOSYM002', 'NSE-FNOSYM003'], $calledByPhase['recover_transient'] ?? []);
+            $this->assertSame(3, IntradayPreviousDayLevel::where('trading_date', $tradingDate)->count());
+            $this->assertSame(0, DB::table('jobs')->where('queue', 'intraday')->count());
+            $this->assertSame(0, DB::table('failed_jobs')->count());
+            $this->assertDatabaseHas('intraday_trading_sessions', [
+                'trading_date' => $tradingDate,
+                'session_status' => IntradayTradingSession::STATUS_RUNNING,
+            ]);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_chunk_queue_work_rejects_malformed_and_empty_candles_and_marks_session_failed(): void
+    {
+        $tradingDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$tradingDate} 07:00:00");
+
+        try {
+            $clock = 1797824700.0;
+            $this->bindFastVirtualProvider($clock);
+            $this->seedFnoUniverse(3);
+
+            Http::fake(function ($request) {
+                parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+                $sym = (string) ($q['groww_symbol'] ?? '');
+
+                if ($sym === 'NSE-FNOSYM001') {
+                    return Http::response([
+                        'status' => 'SUCCESS',
+                        'payload' => ['candles' => [['2026-12-18T00:00:00', 500.0, 510.0, 490.0, 505.0, 100000]]],
+                    ], 200);
+                }
+
+                if ($sym === 'NSE-FNOSYM002') {
+                    return Http::response([
+                        'status' => 'FAILURE',
+                        'error' => ['message' => 'Malformed candle response'],
+                        'payload' => ['candles' => [['2026-12-18T00:00:00', 100.0, 110.0, 90.0, 105.0, 1000]]],
+                    ], 200);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => ['candles' => []],
+                ], 200);
+            });
+
+            dispatch(new InitializeIntradaySessionJob($tradingDate));
+            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            $this->artisan('queue:work', [
+                'connection' => 'database',
+                '--queue' => 'intraday',
+                '--once' => true,
+                '--tries' => 0,
+                '--timeout' => 180,
+            ])->assertSuccessful();
+
+            // Execute up to maxExceptions = 5 chunk attempts via queue:work until permanent failure
+            for ($attempt = 1; $attempt <= 5; $attempt++) {
+                $clock += 2.0;
+                Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:00", 'Asia/Kolkata')->addSeconds($attempt * 2));
+                DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+                $this->artisan('queue:work', [
+                    'connection' => 'database',
+                    '--queue' => 'intraday',
+                    '--once' => true,
+                    '--tries' => 0,
+                    '--timeout' => 240,
+                ])->assertSuccessful();
+            }
+
+            $this->assertSame(0, DB::table('jobs')->where('queue', 'intraday')->count());
+            $this->assertSame(1, DB::table('failed_jobs')->count());
+            $this->assertSame(1, IntradayPreviousDayLevel::where('trading_date', $tradingDate)->count());
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM001',
+            ]);
+            $this->assertDatabaseHas('intraday_trading_sessions', [
+                'trading_date' => $tradingDate,
+                'session_status' => IntradayTradingSession::STATUS_FAILED,
+            ]);
+
+            $prereq = app(IntradaySessionManager::class)->checkInitializationPrerequisite($tradingDate);
+            $this->assertFalse($prereq['levels_ready']);
+            $this->assertFalse($prereq['ready']);
+            $this->assertEqualsCanonicalizing(['FNOSYM002', 'FNOSYM003'], $prereq['missing_symbols']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_invalid_previous_day_level_rows_are_rejected_and_repaired_while_preserving_valid_rows(): void
+    {
+        $tradingDate = '2026-12-21';
+        Carbon::setTestNow(Carbon::parse("{$tradingDate} 09:15:00", 'Asia/Kolkata'));
+        ScanSetting::set('groww_last_token_update', "{$tradingDate} 07:00:00");
+
+        try {
+            $clock = 1797824700.0;
+            $this->bindFastVirtualProvider($clock);
+            $this->seedFnoUniverse(7);
+
+            $session = IntradayTradingSession::create([
+                'trading_date' => $tradingDate,
+                'session_status' => IntradayTradingSession::STATUS_WAITING,
+            ]);
+
+            // 5 distinct invalid rows + 1 future-date row + 1 valid sibling row
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM001',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 0.0,
+                'previous_low' => 100.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM002',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 100.0,
+                'previous_low' => 0.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM003',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 95.0,
+                'previous_low' => 105.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM004',
+                'previous_trading_date' => null,
+                'previous_high' => 210.0,
+                'previous_low' => 190.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM005',
+                'previous_trading_date' => '2026-12-21', // equal to trading_date
+                'previous_high' => 210.0,
+                'previous_low' => 190.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM006',
+                'previous_trading_date' => '2026-12-22', // after trading_date
+                'previous_high' => 210.0,
+                'previous_low' => 190.0,
+            ]);
+            IntradayPreviousDayLevel::create([
+                'intraday_session_id' => $session->id,
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM007',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 888.0,
+                'previous_low' => 777.0,
+            ]);
+
+            $manager = app(IntradaySessionManager::class);
+            $initialPrereq = $manager->checkInitializationPrerequisite($tradingDate, $session, false);
+            $this->assertFalse($initialPrereq['levels_ready']);
+            $this->assertSame(1, $initialPrereq['present_count']);
+            $this->assertEqualsCanonicalizing(
+                ['FNOSYM001', 'FNOSYM002', 'FNOSYM003', 'FNOSYM004', 'FNOSYM005', 'FNOSYM006'],
+                $initialPrereq['missing_symbols']
+            );
+
+            $phase = 'partial_repair';
+            $calledByPhase = [];
+
+            Http::fake(function ($request) use (&$phase, &$calledByPhase) {
+                parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+                $sym = (string) ($q['groww_symbol'] ?? '');
+                $calledByPhase[$phase][] = $sym;
+
+                if ($phase === 'partial_repair' && $sym === 'NSE-FNOSYM006') {
+                    return Http::response([
+                        'status' => 'SUCCESS',
+                        'payload' => ['candles' => []],
+                    ], 200);
+                }
+
+                return Http::response([
+                    'status' => 'SUCCESS',
+                    'payload' => ['candles' => [['2026-12-18T00:00:00', 500.0, 520.0, 480.0, 510.0, 100000]]],
+                ], 200);
+            });
+
+            // Partial repair: 5 invalid rows repaired, valid FNOSYM007 untouched, FNOSYM006 still missing -> throws & stays FAILED
+            try {
+                $manager->initializeSession($tradingDate);
+                $this->fail('Expected IncompleteInitializationException while FNOSYM006 still has empty candles.');
+            } catch (\App\Services\Intraday\IncompleteInitializationException $e) {
+                $this->assertStringContainsString('FNOSYM006', $e->getMessage());
+            }
+
+            $partialSession = IntradayTradingSession::where('trading_date', $tradingDate)->firstOrFail();
+            $this->assertSame(IntradayTradingSession::STATUS_FAILED, $partialSession->session_status);
+            $this->assertNotContains('NSE-FNOSYM007', $calledByPhase['partial_repair'] ?? []);
+
+            foreach (['FNOSYM001', 'FNOSYM002', 'FNOSYM003', 'FNOSYM004', 'FNOSYM005'] as $repairedSym) {
+                $this->assertDatabaseHas('intraday_previous_day_levels', [
+                    'trading_date' => $tradingDate,
+                    'symbol' => $repairedSym,
+                    'previous_trading_date' => '2026-12-18',
+                    'previous_high' => 520.0,
+                    'previous_low' => 480.0,
+                ]);
+            }
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM007',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 888.0,
+                'previous_low' => 777.0,
+            ]);
+
+            $midPrereq = $manager->checkInitializationPrerequisite($tradingDate, $partialSession, false);
+            $this->assertFalse($midPrereq['levels_ready']);
+            $this->assertSame(['FNOSYM006'], $midPrereq['missing_symbols']);
+
+            // Complete repair: only remaining invalid FNOSYM006 is re-fetched -> session becomes RUNNING
+            $phase = 'complete_repair';
+            $repairedSession = $manager->initializeSession($tradingDate);
+
+            $this->assertSame(['NSE-FNOSYM006'], $calledByPhase['complete_repair'] ?? []);
+            $this->assertSame(IntradayTradingSession::STATUS_RUNNING, $repairedSession->session_status);
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM006',
+                'previous_trading_date' => '2026-12-18',
+                'previous_high' => 520.0,
+                'previous_low' => 480.0,
+            ]);
+            $this->assertDatabaseHas('intraday_previous_day_levels', [
+                'trading_date' => $tradingDate,
+                'symbol' => 'FNOSYM007',
+                'previous_high' => 888.0,
+                'previous_low' => 777.0,
+            ]);
+            $this->assertTrue($manager->checkInitializationPrerequisite($tradingDate, $repairedSession, true)['ready']);
+        } finally {
+            Carbon::setTestNow();
+        }
     }
 }

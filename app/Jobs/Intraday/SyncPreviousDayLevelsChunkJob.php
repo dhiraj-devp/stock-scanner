@@ -177,12 +177,34 @@ class SyncPreviousDayLevelsChunkJob implements ShouldQueue
             }
 
             if (!empty($result['missing'])) {
-                $sample = implode(', ', array_slice($result['missing'], 0, 5));
-                $suffix = count($result['missing']) > 5 ? ' (+' . (count($result['missing']) - 5) . ' more)' : '';
+                $reasons = [];
+                if (!empty($result['transient_errors'])) {
+                    $syms = implode(', ', array_slice(array_keys($result['transient_errors']), 0, 5));
+                    $reasons[] = count($result['transient_errors']) . " transient API/network error(s) [{$syms}]";
+                }
+                if (!empty($result['payload_errors'])) {
+                    $syms = implode(', ', array_slice(array_keys($result['payload_errors']), 0, 5));
+                    $reasons[] = count($result['payload_errors']) . " malformed/invalid candle payload(s) [{$syms}]";
+                }
+                if (!empty($result['empty_candle_symbols'])) {
+                    $syms = implode(', ', array_slice($result['empty_candle_symbols'], 0, 5));
+                    $reasons[] = count($result['empty_candle_symbols']) . " empty historical candle response(s) [{$syms}]";
+                }
+                if (!empty($result['missing_instruments'])) {
+                    $syms = implode(', ', array_slice($result['missing_instruments'], 0, 5));
+                    $reasons[] = count($result['missing_instruments']) . " missing instrument mapping(s) [{$syms}]";
+                }
+                if (!empty($result['no_data_symbols'])) {
+                    $syms = implode(', ', array_slice($result['no_data_symbols'], 0, 5));
+                    $reasons[] = count($result['no_data_symbols']) . " symbol(s) with no eligible prior trading day candle [{$syms}]";
+                }
+
+                $detail = !empty($reasons)
+                    ? implode('; ', $reasons)
+                    : (count($result['missing']) . ' symbol(s) [' . implode(', ', array_slice($result['missing'], 0, 5)) . ']');
 
                 throw new IncompleteInitializationException(
-                    "Chunk {$this->chunkIndex} for {$this->tradingDate} missing previous-day levels for "
-                    . count($result['missing']) . " symbol(s) [{$sample}{$suffix}]."
+                    "Chunk {$this->chunkIndex} for {$this->tradingDate} failed for {$detail}."
                 );
             }
         } catch (Throwable $e) {
